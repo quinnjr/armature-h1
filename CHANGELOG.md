@@ -7,6 +7,8 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-04
+
 ### Fixed
 
 - Chunked decoding: a chunk-size or trailer line of exactly the length bound is accepted however it is split across reads. When the CR arrived in one read and the LF in the next, the CR was counted as line content and the line rejected (`400`) as one byte too long, while the same bytes in one segment were accepted. Found by the `chunked` fuzz target's split-invariance check.
