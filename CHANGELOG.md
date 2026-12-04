@@ -9,6 +9,7 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ### Changed
 
+- The `tls` feature now uses rustls's `aws-lc-rs` crypto provider instead of `ring` (rustls 0.23.48 deprecated `ring`: no post-quantum key exchange).
 - Raised the MSRV to Rust 1.100 (`rust-version = "1.100"`); the CI MSRV job now checks on 1.100.0.
 
 ## [0.6.0] - 2026-10-29
