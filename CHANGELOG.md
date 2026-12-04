@@ -7,6 +7,8 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-04
+
 ### Security
 
 - `hyper-backend`: a bare LF in the chunked trailer section is now refused with `400` + close, as on the native backend. The `hyper` floor is now 1.13, the first release that rejects it; hyper 1.11 and 1.12 discarded the rest of the section unread, so a request embedded after the bare LF was never seen. The divergence is gone from BACKENDS.md and `bare_lf_in_trailer_section_400_close` runs on both backends.
