@@ -35,7 +35,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 # distrusted intermediate (RUSTSEC-2026-0382), and without this a consumer's
 # resolver is free to pick one.
 rustls-webpki = { version = "0.103.16", default-features = false, optional = true }
-hyper = { version = "1.11", features = ["server", "http1"], optional = true }
+hyper = { version = "1.13", features = ["server", "http1"], optional = true }
 
 [features]
 default = []
