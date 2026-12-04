@@ -193,7 +193,7 @@ impl TlsConfig {
         // default. A library that installs or requires one imposes a choice on
         // every other rustls user in the binary, and rustls panics rather than
         // guessing when more than one is compiled in.
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| TlsError::Rustls(e.to_string()))?

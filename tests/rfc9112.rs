@@ -438,11 +438,6 @@ fn malformed_targets_400_close_on_both_backends() {
 /// A bare LF there is a line-ending disagreement between hops, and under this
 /// one an embedded request vanished into the "trailers" — so it is refused.
 #[test]
-#[cfg_attr(
-    feature = "hyper-backend",
-    ignore = "see BACKENDS.md: bare LF in the chunked trailer section \
-              (hyper discards the section before the bridge sees it)"
-)]
 fn bare_lf_in_trailer_section_400_close() {
     raw_exchange(
         b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\
