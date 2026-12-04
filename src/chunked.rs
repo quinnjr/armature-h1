@@ -348,7 +348,10 @@ fn find_line(
 ) -> Result<Option<(usize, usize)>, ChunkedError> {
     match memchr::memchr(b'\n', buf) {
         None => {
-            if buf.len() > max {
+            // A trailing CR is the terminator half-arrived, not content: the
+            // complete line below is measured without it, so this must be too.
+            let content = buf.len() - usize::from(buf.last() == Some(&b'\r'));
+            if content > max {
                 return Err(too_long);
             }
             Ok(None)
@@ -640,6 +643,60 @@ mod tests {
         assert_eq!(events[0], data("hello"));
     }
 
+    /// Decode `raw` delivered in one segment; `Ok` on `End` or on running out.
+    ///
+    /// `poll` reports `End` for as long as it is asked once the body is
+    /// complete, so this and [`verdict_dribbled`] stop there rather than
+    /// spinning on it.
+    fn verdict_whole(raw: &[u8]) -> Result<(), ChunkedError> {
+        let mut d = dec();
+        let mut buf = Bytes::from(raw.to_vec());
+        loop {
+            match d.poll(&mut buf) {
+                Err(e) => return Err(e),
+                Ok(Some(ChunkEvent::End)) | Ok(None) => return Ok(()),
+                Ok(Some(_)) => {}
+            }
+        }
+    }
+
+    /// Decode `raw` delivered one byte per read.
+    fn verdict_dribbled(raw: &[u8]) -> Result<(), ChunkedError> {
+        let mut d = dec();
+        let mut buf = Bytes::new();
+        let mut fed = 0;
+        loop {
+            match d.poll(&mut buf) {
+                Err(e) => return Err(e),
+                Ok(Some(ChunkEvent::End)) => return Ok(()),
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+            }
+            if fed == raw.len() {
+                return Ok(());
+            }
+            let mut next = Vec::with_capacity(buf.len() + 1);
+            next.extend_from_slice(&buf);
+            next.push(raw[fed]);
+            buf = Bytes::from(next);
+            fed += 1;
+        }
+    }
+
+    /// A size line of exactly the bound is accepted however it arrives. Read a
+    /// byte at a time, its CR lands before its LF; that CR is the terminator in
+    /// flight, not line content, and counting it rejected a line one segment
+    /// would have accepted (found by the `chunked` fuzz target).
+    #[test]
+    fn size_line_at_the_bound_is_accepted_however_it_is_split() {
+        let mut raw = Vec::from(*b"0;");
+        raw.resize(MAX_SIZE_DIGITS + 256, b'x');
+        raw.extend_from_slice(b"\r\n\r\n");
+
+        assert_eq!(verdict_whole(&raw), Ok(()));
+        assert_eq!(verdict_dribbled(&raw), Ok(()));
+    }
+
     /// The size-line bound must not depend on how the peer packetized its
     /// writes. Feeding an over-long chunk extension one byte at a time trips the
     /// limit while the buffer grows; delivering the identical bytes in a single
@@ -651,41 +708,8 @@ mod tests {
         raw.resize(2 + MAX_SIZE_DIGITS + 256 + 1, b'x');
         raw.extend_from_slice(b"\r\n\r\n");
 
-        // `poll` reports `End` for as long as it is asked once the body is
-        // complete, so both loops stop there rather than spinning on it.
-        let whole = {
-            let mut d = dec();
-            let mut buf = Bytes::from(raw.clone());
-            loop {
-                match d.poll(&mut buf) {
-                    Err(e) => break Err(e),
-                    Ok(Some(ChunkEvent::End)) | Ok(None) => break Ok(()),
-                    Ok(Some(_)) => {}
-                }
-            }
-        };
-
-        let dribbled = {
-            let mut d = dec();
-            let mut buf = Bytes::new();
-            let mut fed = 0;
-            loop {
-                match d.poll(&mut buf) {
-                    Err(e) => break Err(e),
-                    Ok(Some(ChunkEvent::End)) => break Ok(()),
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                }
-                if fed == raw.len() {
-                    break Ok(());
-                }
-                let mut next = Vec::with_capacity(buf.len() + 1);
-                next.extend_from_slice(&buf);
-                next.push(raw[fed]);
-                buf = Bytes::from(next);
-                fed += 1;
-            }
-        };
+        let whole = verdict_whole(&raw);
+        let dribbled = verdict_dribbled(&raw);
 
         assert_eq!(
             dribbled,
