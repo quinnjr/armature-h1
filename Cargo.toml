@@ -2,7 +2,7 @@
 name = "armature-h1"
 version = "0.6.0"
 edition = "2024"
-rust-version = "1.94.1"
+rust-version = "1.100"
 autobenches = false  # Disable auto-discovery, use explicit [[bench]] only
 authors = ["Joseph Quinn <quinn.josephr@proton.me>"]
 license = "Apache-2.0"
