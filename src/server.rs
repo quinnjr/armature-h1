@@ -1316,8 +1316,26 @@ async fn dispatch<S, H, C>(
         // that connects and then says nothing — or stops halfway through a
         // ClientHello — holds a task and an fd for as long as it likes, and
         // under `SO_REUSEPORT` it can aim every such socket at one worker.
-        let handshake =
-            tokio::time::timeout(ctx.cfg.limits.header_timeout, acceptor.accept(stream));
+        //
+        // One deadline from the accept, covering the wait for the first byte
+        // too, and a worker that is shutting down closes a connection that has
+        // sent nothing instead of waiting out the grace period for it.
+        let deadline = header_deadline(ctx.cfg.limits.header_timeout);
+        match tokio::time::timeout_at(deadline, first_byte_or_shutdown(&stream, &ctx.shutdown))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                tracing::debug!(
+                    %peer,
+                    timeout = ?ctx.cfg.limits.header_timeout,
+                    "TLS handshake timed out"
+                );
+                return;
+            }
+        }
+        let handshake = tokio::time::timeout_at(deadline, acceptor.accept(stream));
         // Neither a failed handshake nor an expired one is a protocol error we
         // can report over HTTP; the peer gets a TLS alert from rustls, or
         // nothing at all, and the socket closes. That is the right answer for
@@ -1354,7 +1372,7 @@ async fn dispatch<S, H, C>(
     }
 
     if ctx.cfg.detect_h2c {
-        match peek_preface(stream, &ctx.cfg).await {
+        match peek_preface(stream, &ctx.cfg, &ctx.shutdown).await {
             Some((stream, buffered, Preface::Http2)) => {
                 // The preface is part of the HTTP/2 stream and cannot be re-read
                 // from the socket, so it must travel with the connection.
@@ -1373,27 +1391,69 @@ async fn dispatch<S, H, C>(
     serve_h1(stream, &ctx, Bytes::new(), peer).await;
 }
 
+/// The instant `after` from now, for a deadline that spans several awaits.
+///
+/// Checked, as `tokio::time::timeout` is: `Duration::MAX` is how an embedder
+/// switches a deadline off, and a plain `+` would panic on it.
+fn header_deadline(after: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(after)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
+}
+
+/// Wait until `stream` has something to read, or the worker is shutting down
+/// first. `false` means shutdown, with nothing to read.
+///
+/// A connection that has sent no byte yet is not a request in flight, so it
+/// does not hold shutdown for the grace period. Shutdown is only believed after
+/// one yield, so the reactor is polled and a byte that is already on the socket
+/// is seen: that connection is in flight, and is served.
+async fn first_byte_or_shutdown(stream: &tokio::net::TcpStream, shutdown: &LocalShutdown) -> bool {
+    // `peek`, not `readable`: readiness can be reported spuriously (observed on
+    // Windows, where a fresh socket looked readable at once), whereas `peek`,
+    // like a read, waits until there is a byte or the peer has closed. It takes
+    // nothing off the socket.
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        biased;
+        _ = stream.peek(&mut byte) => return true,
+        () = shutdown.signalled() => {}
+    }
+    tokio::task::yield_now().await;
+    tokio::select! {
+        biased;
+        _ = stream.peek(&mut byte) => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
 /// Read just enough to classify a plaintext connection.
 ///
 /// Returns `None` if the peer closed or errored before deciding. `NeedMore` at
 /// EOF is reported as `Http1`, so a client that opens a connection and says
 /// nothing is handled by the HTTP/1 path's idle timeout rather than being routed
 /// to a fallback that has no bytes to work with.
+///
+/// Also `None` when the worker begins shutting down before the peer has sent a
+/// single byte: nothing is in flight on such a connection. Once a byte has
+/// arrived the connection is classified and served as usual.
 async fn peek_preface(
     mut stream: tokio::net::TcpStream,
     cfg: &Config,
+    shutdown: &LocalShutdown,
 ) -> Option<(tokio::net::TcpStream, Bytes, Preface)> {
     let mut buf = BytesMut::with_capacity(crate::tls::H2C_PREFACE.len());
     // One deadline for the whole preface, not one per read: re-arming per read
     // let a peer dribble a matching byte every `header_timeout` and hold the
     // connection slot for 24 of them.
     //
-    // Checked, as `tokio::time::timeout` is: `Duration::MAX` is how an embedder
-    // switches the deadline off, and a plain `+` would panic on it.
-    let now = tokio::time::Instant::now();
-    let deadline = now
-        .checked_add(cfg.limits.header_timeout)
-        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30));
+    let deadline = header_deadline(cfg.limits.header_timeout);
+    // Nothing has arrived yet, so nothing is in flight: a shutdown ends the
+    // wait. From the first byte on, the connection is served.
+    match tokio::time::timeout_at(deadline, first_byte_or_shutdown(&stream, shutdown)).await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return None,
+    }
     loop {
         match is_h2c_preface(&buf) {
             Preface::NeedMore => {}
@@ -2114,6 +2174,70 @@ mod tests {
         result.expect("a deliberate shutdown is a clean exit");
     }
 
+    /// A connection that has sent no byte yet is not in flight.
+    ///
+    /// Under `detect_h2c` the server reads up to 24 bytes before it knows what
+    /// protocol the peer speaks. A peer that connects and says nothing used to
+    /// hold that read, and so the shutdown, for the whole grace period.
+    #[test]
+    fn shutdown_closes_a_silent_connection_waiting_for_the_h2c_preface() {
+        let grace = Duration::from_secs(3);
+        let server = Server::bind(graceful_config(true, grace).detect_h2c(true)).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        let (_conn, signalled) = rt.block_on(async {
+            let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // Let a worker accept it and start waiting on the preface.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            (s, signalled)
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("serve must return");
+        result.expect("a deliberate shutdown is a clean exit");
+        let took = returned.duration_since(signalled);
+        eprintln!("silent h2c connection shutdown took {took:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Once the first byte of the preface has arrived the connection is in
+    /// flight, shutdown or not: it is classified and served.
+    #[test]
+    fn a_request_whose_first_bytes_arrived_before_shutdown_is_still_served_under_h2c() {
+        let server = Server::bind(graceful_config(true, Duration::from_secs(5)).detect_h2c(true))
+            .expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // Shorter than the 24-byte preface, so the server is still
+            // deciding when the signal lands.
+            s.write_all(b"GET / HT").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            handle.shutdown();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.write_all(b"TP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+                .await
+                .expect("the server must answer and close")
+                .expect("read");
+            let out = String::from_utf8_lossy(&out).to_ascii_lowercase();
+            assert!(out.starts_with("http/1.1 200 ok"), "{out}");
+            assert!(out.contains("connection: close\r\n"), "{out}");
+        });
+        let (result, _) = done.recv_timeout(Duration::from_secs(10)).expect("serve");
+        result.expect("a deliberate shutdown is a clean exit");
+    }
+
     /// A handler that blocks until released, and a signal that it has started.
     fn gated_service(
         started: &Arc<tokio::sync::Notify>,
@@ -2442,7 +2566,7 @@ mod tests {
             ..Default::default()
         });
         let started = std::time::Instant::now();
-        let got = peek_preface(stream, &cfg).await;
+        let got = peek_preface(stream, &cfg, &LocalShutdown::new()).await;
         assert!(
             got.is_none(),
             "an undecided preface past the deadline is dropped"
@@ -2661,7 +2785,7 @@ mod tests {
             header_timeout: Duration::MAX,
             ..Default::default()
         });
-        let got = peek_preface(stream, &cfg).await;
+        let got = peek_preface(stream, &cfg, &LocalShutdown::new()).await;
         assert!(matches!(got, Some((_, _, Preface::Http1))));
         drop(client.await);
     }

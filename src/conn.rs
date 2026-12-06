@@ -1347,7 +1347,7 @@ impl LocalShutdown {
     }
 
     /// Resolves once the flag is set.
-    async fn set(&self) {
+    pub(crate) async fn signalled(&self) {
         loop {
             // Created before the flag is read: `notify_waiters` wakes every
             // `Notified` that exists when it is called, polled or not.
@@ -1363,7 +1363,7 @@ impl LocalShutdown {
 /// Resolves once `shutdown` is set, and never when there is none to watch.
 pub(crate) async fn shutdown_signalled(shutdown: Option<&LocalShutdown>) {
     if let Some(shutdown) = shutdown {
-        shutdown.set().await;
+        shutdown.signalled().await;
         return;
     }
     std::future::pending::<()>().await;
