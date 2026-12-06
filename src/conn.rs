@@ -1319,6 +1319,10 @@ impl<IO> IoState<IO> {
 /// only holder of a receiver, sets this flag once when it sees the signal, and
 /// its connections read the flag and wait on the worker's own `Notify`. Nothing
 /// here is `Send`, and nothing is touched by another thread.
+///
+/// A connection therefore learns of shutdown one worker wakeup after the
+/// signal. A response finished in that window goes out without
+/// `Connection: close`; the connection is then idle and closes at once.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LocalShutdown(Rc<LocalShutdownState>);
 

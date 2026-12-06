@@ -2345,19 +2345,36 @@ mod tests {
     fn shutdown_lets_an_in_flight_request_finish_and_closes_after_it() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let server = Server::bind(graceful_config(true, Duration::from_secs(10))).expect("bind");
+        // One worker, so the idle connection below lives on the same worker as
+        // the one in flight.
+        let cfg = graceful_config(true, Duration::from_secs(10)).workers(1);
+        let server = Server::bind(cfg).expect("bind");
         let addr = server.local_addr();
         let handle = server.handle();
         let done = serve_in_background(server, gated_service(&started, &release));
 
         let rt = current_thread_rt();
         let finished = rt.block_on(async {
+            // Connected, but no request: idle, and closed once the worker has
+            // seen the signal.
+            let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             s.write_all(KEEP_ALIVE_GET).await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), started.notified())
                 .await
                 .expect("the handler must start");
             handle.shutdown();
+            // The signal reaches a connection through its worker. A response
+            // finished before the worker has seen it is written without
+            // `Connection: close` (the connection still closes, as idle, right
+            // after), so release the handler only once the worker has seen it:
+            // the idle connection closing is that proof.
+            let mut buf = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(5), idle.read(&mut buf))
+                .await
+                .expect("the idle connection must close at shutdown")
+                .unwrap_or(0);
+            assert_eq!(n, 0);
             assert!(
                 done.try_recv().is_err(),
                 "serve must wait for the request in flight"
