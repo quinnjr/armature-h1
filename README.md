@@ -81,9 +81,9 @@ migrates cores. Windows, Solaris, and illumos fall back to one listener that onl
 the first worker accepts on, handing connections to the others the same way.
 That worker is then the only acceptor, and a single point of failure: if it
 panics, `Server::serve` stops the other workers and returns an error naming
-the panic, rather than running with nothing accepting. Setting
-`TcpConfig::reuse_port = false` on Unix selects the same single-acceptor path,
-and gives up the kernel's per-core accept scaling.
+the panic, rather than running with nothing accepting. On Unix, setting
+`TcpConfig::reuse_port = false` keeps one listener shared by every worker, each
+accepting on its own clone of it, balanced the same way.
 
 Because nothing migrates, per-core state needs no synchronization: the `Date`
 cache, route caches, and your own service state are all plain

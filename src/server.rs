@@ -104,17 +104,18 @@ pub struct TcpConfig {
     pub backlog: i32,
     /// Use `SO_REUSEPORT` so each worker owns its own listener.
     ///
-    /// Ignored on platforms without it, which fall back to one listener that
-    /// worker 0 accepts on and hands connections from.
+    /// With this off on Unix, the workers share one listening socket, each
+    /// accepting on its own clone of it.
     ///
-    /// With this off, or on a platform without the option, worker 0 is the only
-    /// acceptor. It accepts every connection, serves it or hands it to the
-    /// least loaded worker over a channel, so the accept path is one thread's
-    /// throughput rather than N kernel-balanced ones; leave this on where it
-    /// is supported unless you need a single listening socket. Worker 0 is also
-    /// a single point of failure: if it panics or exits before shutdown, the
-    /// listener closes with it, so the server stops (the other workers drain)
-    /// and [`Server::serve`] returns an error naming the cause, instead of
+    /// Platforms without `SO_REUSEPORT` (Windows, Solaris, illumos) ignore this
+    /// and always use a single acceptor: one listener that only worker 0
+    /// accepts on, serving each connection itself or handing it to the least
+    /// loaded worker over a channel. A clone accepting on Windows was observed
+    /// to block in `accept()` for good, so it is not an option there. That
+    /// accept path is one thread's throughput, and worker 0 is a single point
+    /// of failure: if it panics or exits before shutdown, the listener closes
+    /// with it, so the server stops (the other workers drain) and
+    /// [`Server::serve`] returns an error naming the cause, instead of
     /// continuing without anything accepting.
     pub reuse_port: bool,
 }
@@ -269,7 +270,13 @@ impl ServerHandle {
 enum Listeners {
     /// One listener per worker, via `SO_REUSEPORT`.
     PerWorker(Vec<std::net::TcpListener>),
-    /// One listener, for platforms without `SO_REUSEPORT`.
+    /// One listener, accepted on by every worker through its own `try_clone`.
+    ///
+    /// Used on Unix when `TcpConfig::reuse_port` is off. The clones share one
+    /// open file description, which works there.
+    Cloned(std::net::TcpListener),
+    /// One listener, for platforms without `SO_REUSEPORT` (see
+    /// [`reuse_port_supported`]).
     ///
     /// Only worker 0 accepts on it; the others are fed through the handoff
     /// channels [`Balance`] already uses.
@@ -320,16 +327,19 @@ impl Server {
             }
             (Listeners::PerWorker(v), addr)
         } else {
-            tracing::debug!(
-                workers = cfg.workers,
-                reuse_port_requested = cfg.tcp.reuse_port,
-                reuse_port_supported = reuse_port_supported(),
-                "accepting on one shared listener: worker 0 accepts and hands \
-                 connections to the other workers"
-            );
             let l = bind_one(cfg.addr, &cfg.tcp, false)?;
             let addr = l.local_addr()?;
-            (Listeners::Shared(l), addr)
+            if reuse_port_supported() {
+                // `reuse_port` was turned off: each worker accepts on a clone.
+                (Listeners::Cloned(l), addr)
+            } else {
+                tracing::debug!(
+                    workers = cfg.workers,
+                    "no SO_REUSEPORT on this platform: worker 0 accepts and hands \
+                     connections to the other workers"
+                );
+                (Listeners::Shared(l), addr)
+            }
         };
 
         let (tx, _) = watch::channel(false);
@@ -489,13 +499,27 @@ impl Server {
             Vec::new()
         };
 
-        // Each worker gets its own listener under SO_REUSEPORT. Where that
-        // option does not exist, worker 0 gets the one listener and the rest
-        // `None`: they serve only what is handed to them (see
-        // `Listeners::Shared` for why the listener is not cloned).
+        // Each worker gets its own listener under SO_REUSEPORT, or a clone of the
+        // one listener on Unix with `reuse_port` off. Where SO_REUSEPORT does
+        // not exist, worker 0 gets the one listener and the rest `None`: they
+        // serve only what is handed to them (see `Listeners::Shared` for why
+        // the listener is not cloned).
         let shared = matches!(listeners, Listeners::Shared(_));
         let per_worker: Vec<Option<std::net::TcpListener>> = match listeners {
             Listeners::PerWorker(v) => v.into_iter().map(Some).collect(),
+            Listeners::Cloned(one) => (0..cfg.workers)
+                .map(|_| match one.try_clone() {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        // A missing acceptor beats a crashed server, so this
+                        // stays a skip rather than a hard failure, but it must
+                        // be visible. The worker still serves what the others
+                        // hand it.
+                        tracing::warn!(error = %e, "failed to clone the shared listener for a worker; that worker will not accept");
+                        None
+                    }
+                })
+                .collect(),
             Listeners::Shared(l) => std::iter::once(Some(l))
                 .chain((1..cfg.workers).map(|_| None))
                 .collect(),
@@ -1906,9 +1930,10 @@ mod tests {
         );
     }
 
-    /// Without `SO_REUSEPORT` (Windows, Solaris, illumos, or `reuse_port`
-    /// turned off) the workers share one listening socket, and a shutdown after
-    /// traffic must still stop every one of them.
+    /// With one listening socket shared by the workers (`reuse_port` turned off,
+    /// or no `SO_REUSEPORT` on Windows, Solaris and illumos), a shutdown after
+    /// traffic must still stop every one of them. Windows runs this on the
+    /// single-acceptor path, Unix on cloned listeners.
     ///
     /// Each worker used to accept on its own `try_clone` of that socket.
     /// Observed on Windows: with many clones racing for incoming connections, a
@@ -1917,8 +1942,8 @@ mod tests {
     /// to it, and `serve` blocks in `join` for good. Many workers and many
     /// connections make that near certain there. On Linux the clones share one
     /// file description, so the old code passes this too; the test guards the
-    /// shared-listener path in general, and the handoff assertion keeps the
-    /// single acceptor from quietly serving everything itself.
+    /// shared-listener path in general, and the handoff assertion (single
+    /// acceptor only) keeps it from quietly serving everything itself.
     #[test]
     fn shutdown_after_traffic_on_a_shared_listener_stops_every_worker() {
         let mut cfg = test_config(16);
@@ -1964,15 +1989,19 @@ mod tests {
             served, 1000,
             "every request before the signal must be answered"
         );
-        // The handoff is the fix, so it must be observable: were worker 0 to
-        // serve everything itself, every other assertion here would still pass.
-        // Concurrent connections beyond `HANDOFF_MARGIN` can only reach the
-        // other workers through the balance channels.
-        assert_eq!(
-            per_worker.len(),
-            16,
-            "worker 0 must hand connections to every other worker: {per_worker:?}"
-        );
+        // On the single-acceptor path the handoff is the fix, so it must be
+        // observable: were worker 0 to serve everything itself, every other
+        // assertion here would still pass. Concurrent connections beyond
+        // `HANDOFF_MARGIN` can only reach the other workers through the balance
+        // channels. Where the workers accept on clones instead, the kernel
+        // decides who gets what and nothing is promised about the spread.
+        if !reuse_port_supported() {
+            assert_eq!(
+                per_worker.len(),
+                16,
+                "worker 0 must hand connections to every other worker: {per_worker:?}"
+            );
+        }
 
         handle.shutdown();
         let result = rx.recv_timeout(Duration::from_secs(2)).expect(
@@ -1992,6 +2021,10 @@ mod tests {
     /// stay alive, so without a stop signal `serve` blocks in `join` for good
     /// with nothing accepting.
     #[test]
+    #[cfg_attr(
+        all(unix, not(target_os = "solaris"), not(target_os = "illumos")),
+        ignore = "the single acceptor only runs where SO_REUSEPORT is unsupported"
+    )]
     fn a_panic_in_the_accepting_worker_stops_a_shared_listener_server() {
         let mut cfg = test_config(4);
         cfg.tcp.reuse_port = false;
