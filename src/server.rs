@@ -104,7 +104,8 @@ pub struct TcpConfig {
     pub backlog: i32,
     /// Use `SO_REUSEPORT` so each worker owns its own listener.
     ///
-    /// Ignored on platforms without it, which fall back to one shared listener.
+    /// Ignored on platforms without it, which fall back to one listener that
+    /// worker 0 accepts on and hands connections from.
     pub reuse_port: bool,
 }
 
@@ -253,10 +254,16 @@ impl ServerHandle {
 enum Listeners {
     /// One listener per worker, via `SO_REUSEPORT`.
     PerWorker(Vec<std::net::TcpListener>),
-    /// One shared listener, for platforms without `SO_REUSEPORT`.
+    /// One listener, for platforms without `SO_REUSEPORT`.
     ///
-    /// `TcpListener::accept` takes `&self`, so this needs no lock.
-    Shared(Arc<std::net::TcpListener>),
+    /// Only worker 0 accepts on it; the others are fed through the handoff
+    /// channels [`Balance`] already uses. It is not cloned per worker: on
+    /// Windows a `try_clone` is a `WSADuplicateSocket` descriptor whose
+    /// non-blocking mode does not hold when several clones race for one
+    /// connection, so a losing worker could sit in a blocking `accept()`
+    /// forever, never observe shutdown, and strand every connection handed to
+    /// it.
+    Shared(std::net::TcpListener),
 }
 
 /// A bound, not-yet-serving server.
@@ -290,7 +297,7 @@ impl Server {
         } else {
             let l = bind_one(cfg.addr, &cfg.tcp, false)?;
             let addr = l.local_addr()?;
-            (Listeners::Shared(Arc::new(l)), addr)
+            (Listeners::Shared(l), addr)
         };
 
         let (tx, _) = watch::channel(false);
@@ -450,21 +457,14 @@ impl Server {
             Vec::new()
         };
 
-        // Each worker gets its own listener under SO_REUSEPORT, or a dup of the
-        // one shared listener where that option does not exist.
-        let mut per_worker: Vec<Option<std::net::TcpListener>> = match listeners {
+        // Each worker gets its own listener under SO_REUSEPORT. Where that
+        // option does not exist, worker 0 gets the one listener and the rest
+        // `None`: they serve only what is handed to them (see
+        // `Listeners::Shared` for why the listener is not cloned).
+        let per_worker: Vec<Option<std::net::TcpListener>> = match listeners {
             Listeners::PerWorker(v) => v.into_iter().map(Some).collect(),
-            Listeners::Shared(shared) => (0..cfg.workers)
-                .map(|_| match shared.try_clone() {
-                    Ok(l) => Some(l),
-                    Err(e) => {
-                        // A missing worker beats a crashed server, so this
-                        // stays a skip rather than a hard failure — but it
-                        // must be visible, or a fleet silently runs short.
-                        tracing::warn!(error = %e, "failed to clone the shared listener for a worker; that worker will not start");
-                        None
-                    }
-                })
+            Listeners::Shared(l) => std::iter::once(Some(l))
+                .chain((1..cfg.workers).map(|_| None))
                 .collect(),
         };
 
@@ -492,7 +492,7 @@ impl Server {
         let balance = Arc::new(balance);
 
         let mut handles = Vec::with_capacity(cfg.workers);
-        for (worker, slot) in per_worker.iter_mut().enumerate() {
+        for (worker, std_listener) in per_worker.into_iter().enumerate() {
             let cfg = cfg.clone();
             let make = make.clone();
             let make_fallback = make_fallback.clone();
@@ -502,11 +502,6 @@ impl Server {
             let started = started.clone();
             let balance = balance.clone();
             let inbox = inboxes[worker].take();
-            let Some(std_listener) = slot.take() else {
-                // Never started, so never a handoff target either.
-                balance.retire(worker);
-                continue;
-            };
             let Some(inbox) = inbox else { continue };
 
             let spawned = std::thread::Builder::new()
@@ -844,8 +839,11 @@ impl Balance {
 }
 
 /// One worker's accept loop.
+///
+/// `std_listener` is `None` for a worker that accepts nothing itself and serves
+/// only the connections handed to it (see `Listeners::Shared`).
 async fn worker_loop<F, S, G, H, U, C>(
-    std_listener: std::net::TcpListener,
+    std_listener: Option<std::net::TcpListener>,
     make: F,
     make_fallback: G,
     make_upgrade: U,
@@ -865,10 +863,13 @@ async fn worker_loop<F, S, G, H, U, C>(
         started,
         peers: Peers { balance, mut inbox },
     } = startup;
-    std_listener.set_nonblocking(true).ok();
-    let listener = match TcpListener::from_std(std_listener) {
-        Ok(l) => l,
-        Err(e) => {
+    let listener = match std_listener.map(|l| {
+        l.set_nonblocking(true).ok();
+        TcpListener::from_std(l)
+    }) {
+        None => None,
+        Some(Ok(l)) => Some(l),
+        Some(Err(e)) => {
             tracing::error!(
                 error = %e,
                 worker,
@@ -1026,7 +1027,7 @@ async fn worker_loop<F, S, G, H, U, C>(
                     // close them.
                     () = tokio::time::sleep(FULL_RECHECK),
                         if balance.count(worker) >= max_connections => {}
-                    accepted = listener.accept() => {
+                    accepted = accept_on(listener.as_ref()) => {
                         let (stream, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(e) if !accept_backoff_warranted(&e) => {
@@ -1140,6 +1141,16 @@ async fn worker_loop<F, S, G, H, U, C>(
         .await;
     // Drain: give in-flight connections a bounded window to finish.
     let _ = tokio::time::timeout(cfg.shutdown_grace, local).await;
+}
+
+/// Accept on `listener`, or never complete for a worker that has none.
+async fn accept_on(
+    listener: Option<&TcpListener>,
+) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// One open connection's claim on its worker's [`Limits::max_connections`].
@@ -1713,6 +1724,71 @@ mod tests {
         );
     }
 
+    /// Without `SO_REUSEPORT` (Windows, Solaris, illumos, or `reuse_port`
+    /// turned off) the workers share one listening socket, and a shutdown after
+    /// traffic must still stop every one of them.
+    ///
+    /// Each worker used to accept on its own `try_clone` of that socket. On
+    /// Windows a clone is a `WSADuplicateSocket` descriptor, and its
+    /// non-blocking mode does not hold: when many clones race for the same
+    /// incoming connection, a loser can end up inside a *blocking* `accept()`
+    /// with nothing left to accept. That worker never returns to its runtime,
+    /// never sees the signal, never serves the connections handed to it, and
+    /// `serve` blocks in `join` for good. Many workers and many connections
+    /// make the race near certain there. On Linux the clones share one file
+    /// description, so this passes either way and guards the shared-listener
+    /// path in general.
+    #[test]
+    fn shutdown_after_traffic_on_a_shared_listener_stops_every_worker() {
+        let mut cfg = test_config(16);
+        cfg.tcp.reuse_port = false;
+        let server = Server::bind(cfg).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(server.serve(|| hello));
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Bounded: a connection handed to a stuck worker is never answered,
+        // and an unbounded wait would hang the suite instead of failing it.
+        let served = rt.block_on(async {
+            let mut ok = 0;
+            for _ in 0..10 {
+                let mut set = tokio::task::JoinSet::new();
+                for _ in 0..100 {
+                    set.spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(5), request(addr, GET)).await
+                    });
+                }
+                while let Some(r) = set.join_next().await {
+                    if r.unwrap()
+                        .is_ok_and(|r| r.is_ok_and(|r| r.starts_with("HTTP/1.1 200 OK")))
+                    {
+                        ok += 1;
+                    }
+                }
+            }
+            ok
+        });
+        assert_eq!(
+            served, 1000,
+            "every request before the signal must be answered"
+        );
+
+        handle.shutdown();
+        let result = rx.recv_timeout(Duration::from_secs(2)).expect(
+            "serve must return within 2s of shutdown; a worker that never saw \
+             the signal is still blocked in accept",
+        );
+        result.expect("a deliberate shutdown is a clean exit");
+    }
+
     /// Fires a shutdown from inside `serve`'s own spawn loop.
     ///
     /// `serve_with` clones the service factory once per worker, before that
@@ -2080,7 +2156,7 @@ mod tests {
             ..Default::default()
         });
         rt.block_on(worker_loop(
-            listener,
+            Some(listener),
             || hello,
             || CloseH2,
             || CloseUpgrade,

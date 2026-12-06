@@ -77,8 +77,8 @@ keep-alive connections can leave one core with twice another's share; so a
 worker that accepts while holding at least two more open connections than the
 least loaded one it finds hands the socket to that one before serving
 anything. Once a connection is being served it never
-migrates cores. Windows, Solaris, and illumos fall back to duplicated handles on
-one shared listener, balanced the same way.
+migrates cores. Windows, Solaris, and illumos fall back to one listener that only
+the first worker accepts on, handing connections to the others the same way.
 
 Because nothing migrates, per-core state needs no synchronization: the `Date`
 cache, route caches, and your own service state are all plain
