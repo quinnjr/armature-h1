@@ -10,6 +10,7 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 ### Fixed
 
 - Without `SO_REUSEPORT` (Windows, Solaris, illumos, or `TcpConfig::reuse_port` off), only worker 0 now accepts on the listener and the other workers serve the connections it hands them. Every worker used to accept on its own `try_clone` of the socket. On Windows such a clone is a `WSADuplicateSocket` descriptor whose non-blocking mode does not hold when several clones race for one connection, so a worker could block inside `accept()` for good. That worker never saw `ServerHandle::shutdown`, `Server::serve` never returned, and the connections handed to it were never answered.
+- On that single-acceptor path, worker 0 is the only holder of the listener. If it panics or exits before shutdown, the server now stops and `Server::serve` returns an error naming the cause, instead of leaving the other workers running with nothing accepting.
 
 ## [0.7.1] - 2026-12-04
 

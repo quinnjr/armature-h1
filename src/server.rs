@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpListener;
@@ -106,6 +106,16 @@ pub struct TcpConfig {
     ///
     /// Ignored on platforms without it, which fall back to one listener that
     /// worker 0 accepts on and hands connections from.
+    ///
+    /// With this off, or on a platform without the option, worker 0 is the only
+    /// acceptor. It accepts every connection, serves it or hands it to the
+    /// least loaded worker over a channel, so the accept path is one thread's
+    /// throughput rather than N kernel-balanced ones; leave this on where it
+    /// is supported unless you need a single listening socket. Worker 0 is also
+    /// a single point of failure: if it panics or exits before shutdown, the
+    /// listener closes with it, so the server stops (the other workers drain)
+    /// and [`Server::serve`] returns an error naming the cause, instead of
+    /// continuing without anything accepting.
     pub reuse_port: bool,
 }
 
@@ -263,6 +273,12 @@ enum Listeners {
     /// connection, so a losing worker could sit in a blocking `accept()`
     /// forever, never observe shutdown, and strand every connection handed to
     /// it.
+    ///
+    /// Worker 0 is therefore a single point of failure. If it ends before
+    /// shutdown (a panic, or an early return), an [`AcceptorGuard`] signals the
+    /// same shutdown as [`ServerHandle::shutdown`], and `serve` returns an
+    /// error naming the panic rather than leaving workers alive with nothing
+    /// to accept.
     Shared(std::net::TcpListener),
 }
 
@@ -461,6 +477,7 @@ impl Server {
         // option does not exist, worker 0 gets the one listener and the rest
         // `None`: they serve only what is handed to them (see
         // `Listeners::Shared` for why the listener is not cloned).
+        let shared = matches!(listeners, Listeners::Shared(_));
         let per_worker: Vec<Option<std::net::TcpListener>> = match listeners {
             Listeners::PerWorker(v) => v.into_iter().map(Some).collect(),
             Listeners::Shared(l) => std::iter::once(Some(l))
@@ -491,6 +508,10 @@ impl Server {
         let (balance, mut inboxes) = Balance::new(per_worker.len(), cfg.limits.max_connections);
         let balance = Arc::new(balance);
 
+        // Set by the guard below when the accepting worker of a shared
+        // listener ends without having been told to.
+        let acceptor_failed = Arc::new(AtomicBool::new(false));
+
         let mut handles = Vec::with_capacity(cfg.workers);
         for (worker, std_listener) in per_worker.into_iter().enumerate() {
             let cfg = cfg.clone();
@@ -503,10 +524,22 @@ impl Server {
             let balance = balance.clone();
             let inbox = inboxes[worker].take();
             let Some(inbox) = inbox else { continue };
+            // Only the worker that holds the one shared listener. Under
+            // `SO_REUSEPORT` every worker owns a listener, and losing one
+            // leaves the rest serving.
+            let acceptor_watch =
+                (shared && worker == 0).then(|| (tx.clone(), acceptor_failed.clone()));
 
             let spawned = std::thread::Builder::new()
                 .name(format!("h1-{worker}"))
                 .spawn(move || {
+                    // Built here, on the worker's own thread, so that it runs
+                    // when this thread ends however it ends: a panic unwinds
+                    // through it. Were it built by the spawner, a failed spawn
+                    // would drop it there and report a death that never
+                    // happened.
+                    let _acceptor_guard =
+                        acceptor_watch.map(|(tx, failed)| AcceptorGuard { tx, failed });
                     if let Some(core) = core {
                         // Best effort: a container may forbid it, and failing
                         // to pin costs locality, not correctness.
@@ -592,32 +625,79 @@ impl Server {
         }
 
         let panicked = join_all(handles);
-        if panicked > 0 {
+        if !panicked.is_empty() {
             // A panicked worker took its listener with it, so the server has
             // been serving on fewer cores than it reported ever since. Returning
             // it beats logging it and returning `Ok`: `Ok` is what a supervisor
             // reads as a clean, intentional shutdown.
             return Err(io::Error::other(format!(
-                "{panicked} worker thread(s) panicked"
+                "{} worker thread(s) panicked: {}",
+                panicked.len(),
+                panicked.join("; ")
             )));
+        }
+        if acceptor_failed.load(Ordering::Acquire) {
+            // Not a panic, so nothing above names it: the accepting worker
+            // returned early, and the guard stopped the rest.
+            return Err(io::Error::other(
+                "the worker accepting on the shared listener (h1-0) exited before shutdown, \
+                 so the server was stopped",
+            ));
         }
         Ok(())
     }
 }
 
-/// Join every worker, returning how many ended in a panic.
+/// Stops the server when the worker accepting on a shared listener ends.
 ///
-/// The count is the whole point: `let _ = h.join()` discards the one signal
-/// there is that a worker died rather than stopped.
-fn join_all(handles: Vec<std::thread::JoinHandle<()>>) -> usize {
-    let mut panicked = 0;
+/// That worker holds the only listener (see `Listeners::Shared`). When it dies
+/// the listener closes with it while every other worker stays alive, parked
+/// on a handoff channel nothing feeds any more: the server accepts nothing,
+/// `serve` blocks in `join`, and a supervisor sees a healthy process. The
+/// guard turns that into the same shutdown [`ServerHandle::shutdown`]
+/// signals, so the other workers drain and `serve` returns an error.
+struct AcceptorGuard {
+    tx: watch::Sender<bool>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Drop for AcceptorGuard {
+    fn drop(&mut self) {
+        // The worker only leaves its loop after seeing the signal, so a clean
+        // stop finds it already set. Anything else is a death.
+        if !*self.tx.borrow() {
+            self.failed.store(true, Ordering::Release);
+            tracing::error!(
+                panicking = std::thread::panicking(),
+                "the worker accepting on the shared listener exited before shutdown; \
+                 nothing can accept any more, so the server is stopping"
+            );
+        }
+        let _ = self.tx.send_replace(true);
+    }
+}
+
+/// Join every worker, returning one `"<thread>: <panic message>"` entry for
+/// each that ended in a panic.
+///
+/// The entries are the whole point: `let _ = h.join()` discards the one signal
+/// there is that a worker died rather than stopped, and the message is what
+/// lets the caller's error say which worker and why.
+fn join_all(handles: Vec<std::thread::JoinHandle<()>>) -> Vec<String> {
+    let mut panicked = Vec::new();
     for h in handles {
-        if h.join().is_err() {
-            panicked += 1;
+        let name = h.thread().name().unwrap_or("worker").to_owned();
+        if let Err(payload) = h.join() {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            panicked.push(format!("{name}: {message}"));
         }
     }
-    if panicked > 0 {
-        tracing::error!(panicked, "worker thread(s) panicked");
+    if !panicked.is_empty() {
+        tracing::error!(panicked = ?panicked, "worker thread(s) panicked");
     }
     panicked
 }
@@ -1808,6 +1888,43 @@ mod tests {
              the signal is still blocked in accept",
         );
         result.expect("a deliberate shutdown is a clean exit");
+    }
+
+    /// A panic in the one worker that accepts on a shared listener must stop
+    /// the server, not leave it up and deaf.
+    ///
+    /// Panics in a handler are caught by tokio and never reach the worker
+    /// thread, so the panic is injected where it can: in the service factory,
+    /// which runs on the worker's own thread once the worker has registered its
+    /// listener. Worker 0 then drops the only listener while the other workers
+    /// stay alive, so without a stop signal `serve` blocks in `join` for good
+    /// with nothing accepting.
+    #[test]
+    fn a_panic_in_the_accepting_worker_stops_a_shared_listener_server() {
+        let mut cfg = test_config(4);
+        cfg.tcp.reuse_port = false;
+        let server = Server::bind(cfg).expect("bind");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(server.serve(|| {
+                if std::thread::current().name() == Some("h1-0") {
+                    panic!("injected accept-worker panic");
+                }
+                hello
+            }));
+        });
+
+        let result = rx.recv_timeout(Duration::from_secs(5)).expect(
+            "serve must return after the accepting worker dies; the other \
+             workers have nothing to serve and nothing feeding them",
+        );
+        let err = result.expect_err("a dead acceptor is not a clean exit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("h1-0") && msg.contains("injected accept-worker panic"),
+            "the error must name the worker and the panic: {msg}"
+        );
     }
 
     /// Fires a shutdown from inside `serve`'s own spawn loop.
