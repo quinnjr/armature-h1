@@ -15,6 +15,9 @@ jobs:
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    # A hung test (a worker stuck in accept, a connection that never closes) would
+    # otherwise hold the runner for the 6 h default.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +33,12 @@ jobs:
           # passed every Linux run. These rows run the unit tests, where the
           # server tests live, with default features only.
           - { name: default-windows, os: windows-latest, flags: "--lib" }
+          # The hyper backend has its own shutdown path. Nothing is skipped: on
+          # develop (c0e30bd) the Windows run hangs in
+          # `long_lived_connections_spread_evenly_across_workers` (the
+          # Windows accept hang this branch's single acceptor addresses), and every other
+          # unit test passes.
+          - { name: hyper-backend-windows, os: windows-latest, flags: "--features hyper-backend --lib" }
           - { name: default-macos, os: macos-latest, flags: "--lib" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -47,7 +56,7 @@ jobs:
       # when its test is fixed. `--skip` matches substrings; each name is
       # unique in the file.
       - name: cargo test --test rfc9112 (Windows, three known failures skipped)
-        if: matrix.os == 'windows-latest'
+        if: matrix.name == 'default-windows'
         run: >
           cargo test --test rfc9112 --
           --skip header_timeout_408_close
@@ -62,7 +71,7 @@ jobs:
       # different fix, so the summary line is checked first to tell the two
       # apart.
       - name: fail if a hyper-backend divergence probe unexpectedly passes (see BACKENDS.md)
-        if: contains(matrix.flags, 'hyper-backend')
+        if: contains(matrix.flags, 'hyper-backend') && matrix.os == 'ubuntu-latest'
         run: |
           cargo test ${{ matrix.flags }} --test rfc9112 -- --ignored --format pretty | tee ignored-probes.log || true
           if ! grep -q '^test result:' ignored-probes.log; then
@@ -77,6 +86,7 @@ jobs:
   msrv:
     name: MSRV 1.100
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
