@@ -10,11 +10,13 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 ### Changed
 
 - Graceful shutdown no longer waits out `Config::shutdown_grace` for idle keep-alive connections. When shutdown begins, a connection waiting between requests closes at once, and one with a request in flight finishes it, sends the response with `Connection: close`, and closes. The grace is now only a cap for requests that do not finish. With one idle keep-alive client, `Server::serve` took the full 10 s grace to return after `shutdown()`; it now returns in under a millisecond. Applies to both the native and the `hyper-backend` paths.
+- On Unix, `TcpConfig::reuse_port = false` now takes the single-acceptor path (worker 0 accepts every connection and serves it or hands it to the least loaded worker) instead of one cloned listener per worker. Accept throughput is then bounded by one thread, so leave `reuse_port` on unless you need a single listening socket.
 
 ### Fixed
 
-- Without `SO_REUSEPORT` (Windows, Solaris, illumos, or `TcpConfig::reuse_port` off), only worker 0 now accepts on the listener and the other workers serve the connections it hands them. Every worker used to accept on its own `try_clone` of the socket. On Windows such a clone is a `WSADuplicateSocket` descriptor whose non-blocking mode does not hold when several clones race for one connection, so a worker could block inside `accept()` for good. That worker never saw `ServerHandle::shutdown`, `Server::serve` never returned, and the connections handed to it were never answered.
+- Without `SO_REUSEPORT` (Windows, Solaris, illumos, or `TcpConfig::reuse_port` off), only worker 0 now accepts on the listener and the other workers serve the connections it hands them. Every worker used to accept on its own `try_clone` of the socket. On Windows a worker accepting on such a clone was observed to block inside `accept()` for good, even though the clone was set non-blocking; a std-only repro without tokio reproduces it (the exact cause is not established, possibly `WSADuplicateSocket` clones not sharing a non-blocking mode). That worker never saw `ServerHandle::shutdown`, `Server::serve` never returned, and the connections handed to it were never answered.
 - On that single-acceptor path, worker 0 is the only holder of the listener. If it panics or exits before shutdown, the server now stops and `Server::serve` returns an error naming the cause, instead of leaving the other workers running with nothing accepting.
+- `Server::bind` now fails if it cannot set a listener non-blocking; the worker used to ignore that error. The server logs at `debug!` when it takes the single-acceptor path.
 
 ## [0.7.1] - 2026-12-04
 

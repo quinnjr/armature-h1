@@ -272,12 +272,16 @@ enum Listeners {
     /// One listener, for platforms without `SO_REUSEPORT`.
     ///
     /// Only worker 0 accepts on it; the others are fed through the handoff
-    /// channels [`Balance`] already uses. It is not cloned per worker: on
-    /// Windows a `try_clone` is a `WSADuplicateSocket` descriptor whose
-    /// non-blocking mode does not hold when several clones race for one
-    /// connection, so a losing worker could sit in a blocking `accept()`
-    /// forever, never observe shutdown, and strand every connection handed to
-    /// it.
+    /// channels [`Balance`] already uses.
+    ///
+    /// It is not cloned per worker. Observed on Windows: a worker accepting on
+    /// a `try_clone` of the listener can block inside `accept()` for good
+    /// although the clone was set non-blocking, so it never sees shutdown and
+    /// strands every connection handed to it. A std-only repro (24 threads,
+    /// each setting its own clone non-blocking and looping on `accept`; no
+    /// tokio or mio) left a thread blocked in 9 of 10 runs. That the cause is
+    /// `WSADuplicateSocket` giving each clone its own non-blocking mode is a
+    /// guess consistent with those runs, not something they establish.
     ///
     /// Worker 0 is therefore a single point of failure. If it ends before
     /// shutdown (a panic, or an early return), an [`AcceptorGuard`] signals the
@@ -316,6 +320,13 @@ impl Server {
             }
             (Listeners::PerWorker(v), addr)
         } else {
+            tracing::debug!(
+                workers = cfg.workers,
+                reuse_port_requested = cfg.tcp.reuse_port,
+                reuse_port_supported = reuse_port_supported(),
+                "accepting on one shared listener: worker 0 accepts and hands \
+                 connections to the other workers"
+            );
             let l = bind_one(cfg.addr, &cfg.tcp, false)?;
             let addr = l.local_addr()?;
             (Listeners::Shared(l), addr)
@@ -948,20 +959,21 @@ async fn worker_loop<F, S, G, H, U, C>(
         started,
         peers: Peers { balance, mut inbox },
     } = startup;
-    let listener = match std_listener.map(|l| {
-        l.set_nonblocking(true).ok();
-        TcpListener::from_std(l)
-    }) {
+    // The listener arrives non-blocking: `bind_one` sets that, and a failure to
+    // is a startup error from `Server::bind`.
+    let listener = match std_listener {
         None => None,
-        Some(Ok(l)) => Some(l),
-        Some(Err(e)) => {
-            tracing::error!(
-                error = %e,
-                worker,
-                "worker could not register its listener and will not serve"
-            );
-            return;
-        }
+        Some(l) => match TcpListener::from_std(l) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    worker,
+                    "worker could not register its listener and will not serve"
+                );
+                return;
+            }
+        },
     };
     // Announced before the shutdown flag is ever read, so a server stopped
     // before it started still counts every worker as having started — the check
@@ -1509,6 +1521,10 @@ fn bind_one(
 
     // Nagle is disabled on each accepted stream in `worker_loop`, which is where
     // it actually governs response latency.
+    // Non-blocking here, where a failure is a `bind` error naming its cause. A
+    // listener that stayed blocking would park its worker in `accept()` past
+    // any shutdown signal, and on the shared path it is the only one there is.
+    socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(tcp.backlog)?;
     Ok(socket.into())
@@ -1826,16 +1842,15 @@ mod tests {
     /// turned off) the workers share one listening socket, and a shutdown after
     /// traffic must still stop every one of them.
     ///
-    /// Each worker used to accept on its own `try_clone` of that socket. On
-    /// Windows a clone is a `WSADuplicateSocket` descriptor, and its
-    /// non-blocking mode does not hold: when many clones race for the same
-    /// incoming connection, a loser can end up inside a *blocking* `accept()`
-    /// with nothing left to accept. That worker never returns to its runtime,
-    /// never sees the signal, never serves the connections handed to it, and
-    /// `serve` blocks in `join` for good. Many workers and many connections
-    /// make the race near certain there. On Linux the clones share one file
-    /// description, so this passes either way and guards the shared-listener
-    /// path in general.
+    /// Each worker used to accept on its own `try_clone` of that socket.
+    /// Observed on Windows: with many clones racing for incoming connections, a
+    /// worker can end up inside a *blocking* `accept()`. It never returns to
+    /// its runtime, never sees the signal, never serves the connections handed
+    /// to it, and `serve` blocks in `join` for good. Many workers and many
+    /// connections make that near certain there. On Linux the clones share one
+    /// file description, so the old code passes this too; the test guards the
+    /// shared-listener path in general, and the handoff assertion keeps the
+    /// single acceptor from quietly serving everything itself.
     #[test]
     fn shutdown_after_traffic_on_a_shared_listener_stops_every_worker() {
         let mut cfg = test_config(16);
@@ -2499,6 +2514,7 @@ mod tests {
             .build()
             .unwrap();
         let listener = std::net::TcpListener::bind(loopback()).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let (balance, mut inboxes) = Balance::new(1, 10);
         let balance = Arc::new(balance);
         let inbox = inboxes[0].take().unwrap();
