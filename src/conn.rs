@@ -22,6 +22,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 /// How much to read per syscall.
 const READ_CHUNK: usize = 8 * 1024;
@@ -251,6 +252,10 @@ pub struct Connection<IO, S> {
     /// 32 bytes at worst, so this is carried by value rather than behind an
     /// `Rc`: sharing it would cost a pointer chase per request to save nothing.
     peer: Option<SocketAddr>,
+    /// The server's shutdown flag, when this connection is served by one. Once
+    /// it is set, a connection waiting between requests closes at once, and one
+    /// with a request in flight answers it with `Connection: close`.
+    shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl<IO, S> Connection<IO, S>
@@ -306,7 +311,26 @@ where
             out: BytesMut::with_capacity(1024),
             body_read: Rc::new(Cell::new(false)),
             peer: None,
+            shutdown: None,
         }
+    }
+
+    /// Wind this connection down when `shutdown` turns `true`.
+    ///
+    /// Idle between requests, the connection closes at once. A request already
+    /// begun is finished, its response carries `Connection: close`, and the
+    /// connection then closes. It is the caller's grace period, not this
+    /// connection, that bounds a request that never finishes.
+    #[must_use]
+    #[cfg_attr(feature = "hyper-backend", allow(dead_code))]
+    pub(crate) fn with_shutdown(mut self, shutdown: Option<watch::Receiver<bool>>) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Whether the server this connection belongs to has begun shutting down.
+    fn shutting_down(&self) -> bool {
+        self.shutdown.as_ref().is_some_and(|rx| *rx.borrow())
     }
 
     /// Report `peer` as the connection's remote address on every request.
@@ -385,6 +409,7 @@ where
             match self.read_until_head_or_idle().await? {
                 HeadOutcome::Eof => return Ok(None),
                 HeadOutcome::IdleTimeout => return Ok(None),
+                HeadOutcome::Shutdown => return Ok(None),
                 HeadOutcome::HeaderTimeout => {
                     self.write_error(Version::Http11, 408).await?;
                     return Ok(None);
@@ -638,7 +663,9 @@ where
             // default; a handler that wants keep-alive on a request with a body
             // must read that body.
             let body_consumed = body_read.get();
-            let keep_alive = keep_alive && body_consumed;
+            // A server shutting down answers what is in flight and then lets
+            // the connection go, rather than waiting for a next request.
+            let keep_alive = keep_alive && body_consumed && !self.shutting_down();
 
             let disposition = self
                 .write_response(
@@ -709,15 +736,37 @@ where
             self.cfg.limits.idle_timeout
         });
         let mut started = had_bytes;
+        // Whether a shutdown has already been given one more look at the
+        // socket; see the shutdown arm below.
+        let mut settled = false;
 
         loop {
             let read = {
                 let shared = self.shared.clone();
                 let deadline = &mut self.deadline;
+                let shutdown = &mut self.shutdown;
                 tokio::select! {
                     biased;
                     () = deadline.expired() => None,
+                    // Read first (`biased`): a request already in the socket
+                    // when shutdown begins is in flight, not idle, and is read
+                    // and answered. Only a connection with no byte of the next
+                    // request waits on the signal.
                     r = std::future::poll_fn(|cx| shared.borrow_mut().poll_read_more(cx)) => Some(r),
+                    () = shutdown_signalled(shutdown), if !started => {
+                        // A connection adopted or accepted just before the
+                        // signal may not have had its socket's readiness
+                        // delivered yet, so "nothing to read" is not yet
+                        // known. Yield once, so the reactor is polled, and
+                        // read again before calling it idle: a request that
+                        // is already here is in flight, not idle.
+                        if settled {
+                            return Ok(HeadOutcome::Shutdown);
+                        }
+                        settled = true;
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
             };
 
@@ -1261,6 +1310,19 @@ impl<IO> IoState<IO> {
     }
 }
 
+/// Resolves once `shutdown` is set, and never when there is none to watch.
+///
+/// A dropped sender is not a signal: whoever owns it has simply gone, and this
+/// connection ends on its own deadlines.
+pub(crate) async fn shutdown_signalled(shutdown: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = shutdown
+        && rx.wait_for(|down| *down).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Why head reading stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeadOutcome {
@@ -1270,6 +1332,8 @@ enum HeadOutcome {
     Eof,
     /// No request began within the idle deadline.
     IdleTimeout,
+    /// The server began shutting down while no request had begun.
+    Shutdown,
     /// A request began but its head never completed.
     HeaderTimeout,
     /// The head was rejected before parsing, with this status.

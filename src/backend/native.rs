@@ -19,6 +19,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::watch;
 
 /// Shares one service across every connection on a worker.
 #[cfg_attr(feature = "hyper-backend", allow(dead_code))]
@@ -44,6 +45,7 @@ impl Backend for NativeBackend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
+        shutdown: Option<watch::Receiver<bool>>,
     ) -> io::Result<Option<Upgraded>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -51,6 +53,7 @@ impl Backend for NativeBackend {
     {
         Connection::with_buffered(io, RcService(service), cfg, date, buffered)
             .with_peer(peer)
+            .with_shutdown(shutdown)
             .serve()
             .await
     }

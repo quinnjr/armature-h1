@@ -151,7 +151,12 @@ pub struct Config {
     /// [`Config::server_name`] when you want one. A value that is not a valid
     /// field value (CR, LF, NUL) is dropped at write time.
     pub server_name: Option<Bytes>,
-    /// How long to let in-flight connections finish after a shutdown signal.
+    /// How long to let in-flight requests finish after a shutdown signal.
+    ///
+    /// A cap, not a wait: connections idle between requests close at once when
+    /// shutdown begins, and one with a request in flight answers it with
+    /// `Connection: close` and then closes. Only a request that does not finish
+    /// within this long is cut off.
     pub shutdown_grace: Duration,
     /// Detect the h2c prior-knowledge preface on plaintext connections and route
     /// it to the HTTP/2 fallback.
@@ -985,6 +990,7 @@ async fn worker_loop<F, S, G, H, U, C>(
         conn_cfg,
         date: Rc::new(RefCell::new(DateCache::new())),
         cfg: cfg.clone(),
+        shutdown: rx.clone(),
     });
 
     let local = tokio::task::LocalSet::new();
@@ -1264,6 +1270,8 @@ struct WorkerCtx<S, H, C> {
     conn_cfg: Rc<ConnConfig>,
     date: Rc<RefCell<DateCache>>,
     cfg: Rc<Config>,
+    /// The server's shutdown flag, for each connection to wind itself down by.
+    shutdown: watch::Receiver<bool>,
 }
 
 /// Decide what protocol a connection speaks, then serve or hand it off.
@@ -1397,13 +1405,14 @@ where
     //
     // An upgraded transport goes to the connection consumer, which is
     // `CloseUpgrade` unless the caller plugged one in via `serve_with`.
-    let served = crate::backend::serve_connection(
+    let served = crate::backend::serve_connection_until_shutdown(
         io,
         ctx.service.clone(),
         ctx.conn_cfg.clone(),
         ctx.date.clone(),
         buffered,
         Some(peer),
+        ctx.shutdown.clone(),
     )
     .await;
 
@@ -1925,6 +1934,224 @@ mod tests {
             msg.contains("h1-0") && msg.contains("injected accept-worker panic"),
             "the error must name the worker and the panic: {msg}"
         );
+    }
+
+    /// Config for the graceful-shutdown tests: deadlines long enough that none
+    /// of them can be what ends a connection.
+    fn graceful_config(reuse_port: bool, grace: Duration) -> Config {
+        let mut cfg = test_config(2).limits(Limits {
+            idle_timeout: Duration::from_secs(60),
+            header_timeout: Duration::from_secs(60),
+            ..Default::default()
+        });
+        cfg.tcp.reuse_port = reuse_port;
+        cfg.shutdown_grace = grace;
+        cfg
+    }
+
+    /// Run `serve` on its own thread. The receiver yields its result and the
+    /// instant it returned.
+    fn serve_in_background<F, S>(
+        server: Server,
+        make: F,
+    ) -> std::sync::mpsc::Receiver<(io::Result<()>, std::time::Instant)>
+    where
+        F: Fn() -> S + Send + Clone + 'static,
+        S: H1Service + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = server.serve(make);
+            let _ = tx.send((result, std::time::Instant::now()));
+        });
+        rx
+    }
+
+    fn current_thread_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Read from `s` until what has arrived ends with `suffix`.
+    async fn read_until_suffix(s: &mut tokio::net::TcpStream, suffix: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !out.ends_with(suffix) {
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut chunk))
+                .await
+                .expect("the response must arrive")
+                .expect("read");
+            assert_ne!(n, 0, "closed before the response ended: {out:?}");
+            out.extend_from_slice(&chunk[..n]);
+        }
+        out
+    }
+
+    const KEEP_ALIVE_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+
+    /// One idle keep-alive connection, then shutdown: how long `serve` takes to
+    /// return, and whether the server closed the connection.
+    fn idle_keep_alive_shutdown(reuse_port: bool) -> Duration {
+        let server =
+            Server::bind(graceful_config(reuse_port, Duration::from_secs(10))).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        let signalled = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(KEEP_ALIVE_GET).await.unwrap();
+            // The response is in: the connection is now idle between requests.
+            let out = read_until_suffix(&mut s, b"hi").await;
+            assert!(out.starts_with(b"HTTP/1.1 200 OK"));
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut buf))
+                .await
+                .expect("an idle connection must be closed when shutdown begins")
+                // A reset is a close too.
+                .unwrap_or(0);
+            assert_eq!(n, 0, "nothing more is owed on an idle connection");
+            signalled
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(15))
+            .expect("serve must return");
+        result.expect("a deliberate shutdown is a clean exit");
+        returned.duration_since(signalled)
+    }
+
+    /// Graceful shutdown closes connections that are idle between requests at
+    /// once. The grace period is a cap for requests in flight, not a wait for
+    /// keep-alive clients to leave: with one idle connection open `serve` used
+    /// to take the whole grace (10 s).
+    #[test]
+    fn shutdown_closes_an_idle_keep_alive_connection_at_once() {
+        let took = idle_keep_alive_shutdown(true);
+        eprintln!("idle keep-alive shutdown took {took:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// The same, on the shared-listener path, where the connection may live on
+    /// a worker other than the one that accepted it.
+    #[test]
+    fn shutdown_closes_an_idle_keep_alive_connection_at_once_on_a_shared_listener() {
+        let took = idle_keep_alive_shutdown(false);
+        eprintln!("idle keep-alive shutdown (shared listener) took {took:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// A handler that blocks until released, and a signal that it has started.
+    fn gated_service(
+        started: &Arc<tokio::sync::Notify>,
+        release: &Arc<tokio::sync::Notify>,
+    ) -> impl Fn() -> Gated + Send + Clone + 'static {
+        let (started, release) = (started.clone(), release.clone());
+        move || Gated {
+            started: started.clone(),
+            release: release.clone(),
+        }
+    }
+
+    struct Gated {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl H1Service for Gated {
+        type Future = Pin<Box<dyn Future<Output = Response>>>;
+
+        fn call(&self, _req: Request) -> Self::Future {
+            let (started, release) = (self.started.clone(), self.release.clone());
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Response::text("hi")
+            })
+        }
+    }
+
+    /// A request in flight when shutdown begins finishes, is answered with
+    /// `Connection: close`, and the server stops right after instead of
+    /// waiting for the keep-alive connection to be reused.
+    #[test]
+    fn shutdown_lets_an_in_flight_request_finish_and_closes_after_it() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = Server::bind(graceful_config(true, Duration::from_secs(10))).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, gated_service(&started, &release));
+
+        let rt = current_thread_rt();
+        let finished = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(KEEP_ALIVE_GET).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("the handler must start");
+            handle.shutdown();
+            assert!(
+                done.try_recv().is_err(),
+                "serve must wait for the request in flight"
+            );
+            release.notify_one();
+            // Ends at EOF: the server closes after this response.
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+                .await
+                .expect("the server must close after the in-flight response")
+                .expect("read");
+            let out = String::from_utf8_lossy(&out).to_ascii_lowercase();
+            assert!(out.starts_with("http/1.1 200 ok"), "{out}");
+            assert!(out.contains("connection: close\r\n"), "{out}");
+            assert!(out.ends_with("hi"), "{out}");
+            std::time::Instant::now()
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serve must return once the request has been answered");
+        result.expect("a deliberate shutdown is a clean exit");
+        assert!(
+            returned.saturating_duration_since(finished) < Duration::from_secs(1),
+            "serve lingered after the last connection closed"
+        );
+    }
+
+    /// The grace period still bounds a request that never finishes.
+    #[test]
+    fn shutdown_grace_still_bounds_a_request_that_never_finishes() {
+        let grace = Duration::from_millis(500);
+        let started = Arc::new(tokio::sync::Notify::new());
+        // Never notified: the handler stays pending until it is dropped.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = Server::bind(graceful_config(true, grace)).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, gated_service(&started, &release));
+
+        let rt = current_thread_rt();
+        let (_conn, signalled) = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(KEEP_ALIVE_GET).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("the handler must start");
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            (s, signalled)
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the grace period must bound the drain");
+        result.expect("a deliberate shutdown is a clean exit");
+        let took = returned.duration_since(signalled);
+        assert!(took >= grace, "returned before the grace elapsed: {took:?}");
+        assert!(took < grace + Duration::from_secs(2), "took {took:?}");
     }
 
     /// Fires a shutdown from inside `serve`'s own spawn loop.
