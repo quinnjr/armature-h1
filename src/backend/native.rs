@@ -10,6 +10,7 @@
 //! not what keeps these items alive.) Hence the `dead_code` allowances below.
 
 use super::Backend;
+use crate::conn::LocalShutdown;
 use crate::conn::{ConnConfig, Connection};
 use crate::service::{H1Service, Upgraded};
 use crate::write::DateCache;
@@ -19,7 +20,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
 
 /// Shares one service across every connection on a worker.
 #[cfg_attr(feature = "hyper-backend", allow(dead_code))]
@@ -45,7 +45,7 @@ impl Backend for NativeBackend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
-        shutdown: Option<watch::Receiver<bool>>,
+        shutdown: Option<LocalShutdown>,
     ) -> io::Result<Option<Upgraded>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,

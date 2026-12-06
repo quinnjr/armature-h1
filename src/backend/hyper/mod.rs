@@ -33,7 +33,7 @@ pub(crate) mod io;
 
 use super::Backend;
 use crate::Version;
-use crate::conn::{ConnConfig, shutdown_signalled};
+use crate::conn::{ConnConfig, LocalShutdown, shutdown_signalled};
 use crate::deadline::ConnDeadline;
 use crate::header::HeaderVec;
 use crate::limits::Limits;
@@ -51,7 +51,6 @@ use std::rc::Rc;
 use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
 
 /// hyper's hard floor for `max_buf_size`; passing less panics.
 const MIN_HYPER_BUF: usize = 8 * 1024;
@@ -427,7 +426,7 @@ impl Backend for HyperBackend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
-        shutdown: Option<watch::Receiver<bool>>,
+        shutdown: Option<LocalShutdown>,
     ) -> stdio::Result<Option<Upgraded>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -498,8 +497,7 @@ impl Backend for HyperBackend {
             // flight finishes it with `Connection: close`. Polling the
             // connection first means a request already readable when the
             // signal lands is read, and counts as in flight.
-            let mut shutdown = shutdown;
-            let signalled = shutdown_signalled(&mut shutdown);
+            let signalled = shutdown_signalled(shutdown.as_ref());
             tokio::pin!(signalled);
             let mut draining = false;
             // Set while a shutdown that found the connection idle is given one

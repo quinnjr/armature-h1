@@ -11,6 +11,7 @@ pub(crate) mod hyper;
 pub(crate) mod native;
 
 use crate::conn::ConnConfig;
+use crate::conn::LocalShutdown;
 use crate::service::{H1Service, Upgraded};
 use crate::write::DateCache;
 use bytes::Bytes;
@@ -20,7 +21,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::watch;
 
 /// One way of serving an HTTP/1 connection to completion.
 pub(crate) trait Backend {
@@ -42,7 +42,7 @@ pub(crate) trait Backend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
-        shutdown: Option<watch::Receiver<bool>>,
+        shutdown: Option<LocalShutdown>,
     ) -> impl Future<Output = io::Result<Option<Upgraded>>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -84,7 +84,7 @@ pub(crate) async fn serve_connection_until_shutdown<IO, S>(
     date: Rc<RefCell<DateCache>>,
     buffered: Bytes,
     peer: Option<SocketAddr>,
-    shutdown: watch::Receiver<bool>,
+    shutdown: LocalShutdown,
 ) -> io::Result<Option<Upgraded>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + 'static,

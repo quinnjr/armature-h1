@@ -9,7 +9,7 @@
 //! per-core date caches and service state safe to keep non-atomic.
 
 use crate::Limits;
-use crate::conn::ConnConfig;
+use crate::conn::{ConnConfig, LocalShutdown};
 use crate::service::{H1Service, Transport};
 use crate::tls::{H2Fallback, Preface, UpgradeConsumer, is_h2c_preface};
 use crate::write::DateCache;
@@ -995,6 +995,9 @@ async fn worker_loop<F, S, G, H, U, C>(
         tick: cfg.tick,
         server_name: cfg.server_name.clone(),
     });
+    // The one flag this worker's connections read. Only this function holds a
+    // receiver of the shared channel; see `LocalShutdown`.
+    let shutdown = LocalShutdown::new();
     let ctx = Rc::new(WorkerCtx {
         service: Rc::new(make()),
         fallback: Rc::new(make_fallback()),
@@ -1002,7 +1005,7 @@ async fn worker_loop<F, S, G, H, U, C>(
         conn_cfg,
         date: Rc::new(RefCell::new(DateCache::new())),
         cfg: cfg.clone(),
-        shutdown: rx.clone(),
+        shutdown: shutdown.clone(),
     });
 
     let local = tokio::task::LocalSet::new();
@@ -1207,6 +1210,11 @@ async fn worker_loop<F, S, G, H, U, C>(
         })
         .await;
 
+    // Passed on to this worker's connections. From here they wind down on their
+    // own, reading a flag no other thread touches. Set before the drain below,
+    // and so also for a connection adopted from the inbox after this point.
+    shutdown.trigger();
+
     // No new connections for this worker from here on, its own or handed over:
     // retired, it is never picked, and a sender racing the close gets its
     // connection back and serves it itself. Connections already queued were
@@ -1282,8 +1290,8 @@ struct WorkerCtx<S, H, C> {
     conn_cfg: Rc<ConnConfig>,
     date: Rc<RefCell<DateCache>>,
     cfg: Rc<Config>,
-    /// The server's shutdown flag, for each connection to wind itself down by.
-    shutdown: watch::Receiver<bool>,
+    /// This worker's shutdown flag, for each connection to wind itself down by.
+    shutdown: LocalShutdown,
 }
 
 /// Decide what protocol a connection speaks, then serve or hand it off.
@@ -2058,6 +2066,52 @@ mod tests {
         let took = idle_keep_alive_shutdown(false);
         eprintln!("idle keep-alive shutdown (shared listener) took {took:?}");
         assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Connections must not hold the server's shared shutdown channel.
+    ///
+    /// Every clone of a `watch::Receiver` reads one `RwLock` and waits on one
+    /// `Notify` mutex that all cores share, so a receiver per connection puts a
+    /// shared cache line on the per-response path. Only the workers may hold
+    /// one; each connection reads a worker-local flag instead.
+    #[test]
+    fn open_connections_do_not_hold_the_shared_shutdown_receiver() {
+        let server = Server::bind(graceful_config(true, Duration::from_secs(10))).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        rt.block_on(async {
+            // Let both workers subscribe, then count the baseline.
+            let mut baseline = handle.tx.receiver_count();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let now = handle.tx.receiver_count();
+                if now == baseline {
+                    break;
+                }
+                baseline = now;
+            }
+
+            let mut open = Vec::new();
+            for _ in 0..16 {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(KEEP_ALIVE_GET).await.unwrap();
+                let out = read_until_suffix(&mut s, b"hi").await;
+                assert!(out.starts_with(b"HTTP/1.1 200 OK"));
+                open.push(s);
+            }
+            assert_eq!(
+                handle.tx.receiver_count(),
+                baseline,
+                "16 open keep-alive connections must not each hold a receiver"
+            );
+            handle.shutdown();
+        });
+        let (result, _) = done.recv_timeout(Duration::from_secs(15)).expect("serve");
+        result.expect("a deliberate shutdown is a clean exit");
     }
 
     /// A handler that blocks until released, and a signal that it has started.
