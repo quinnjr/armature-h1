@@ -158,6 +158,10 @@ pub struct Config {
     /// shutdown begins, and one with a request in flight answers it with
     /// `Connection: close` and then closes. Only a request that does not finish
     /// within this long is cut off.
+    ///
+    /// A connection that has sent only part of a request head counts as having a
+    /// request in flight. It is held until the grace ends and then closed without
+    /// a response, unless its own header deadline fires first and answers 408.
     pub shutdown_grace: Duration,
     /// Detect the h2c prior-knowledge preface on plaintext connections and route
     /// it to the HTTP/2 fallback.
@@ -2269,6 +2273,39 @@ mod tests {
         });
         let (result, _) = done.recv_timeout(Duration::from_secs(10)).expect("serve");
         result.expect("a deliberate shutdown is a clean exit");
+    }
+
+    /// A partly received request head counts as in flight: the connection is
+    /// held until the grace ends, then closed without a response. This pins the
+    /// behavior `Config::shutdown_grace` documents.
+    #[test]
+    fn a_partial_request_head_is_held_until_the_grace_then_closed_unanswered() {
+        let grace = Duration::from_millis(600);
+        let server = Server::bind(graceful_config(true, grace)).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        let (out, signalled, closed) = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHo").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+                .await
+                .expect("the connection must be closed when the grace ends")
+                .unwrap_or(0);
+            (out, signalled, std::time::Instant::now())
+        });
+        let (result, _) = done.recv_timeout(Duration::from_secs(10)).expect("serve");
+        result.expect("a deliberate shutdown is a clean exit");
+        assert!(out.is_empty(), "no response is owed: {out:?}");
+        let held = closed.duration_since(signalled);
+        assert!(held >= grace - Duration::from_millis(50), "held {held:?}");
+        assert!(held < grace + Duration::from_secs(2), "held {held:?}");
     }
 
     /// A handler that blocks until released, and a signal that it has started.
