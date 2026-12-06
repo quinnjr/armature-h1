@@ -14,17 +14,23 @@ env:
 jobs:
   test:
     name: test (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # Explicit rows, not --all-features: a combo that stops being listed
         # here stops being tested, visibly.
         include:
-          - { name: default, flags: "" }
-          - { name: tls, flags: "--features tls" }
-          - { name: hyper-backend, flags: "--features hyper-backend" }
-          - { name: hyper-backend-tls, flags: "--features hyper-backend,tls" }
+          - { name: default, os: ubuntu-latest, flags: "" }
+          - { name: tls, os: ubuntu-latest, flags: "--features tls" }
+          - { name: hyper-backend, os: ubuntu-latest, flags: "--features hyper-backend" }
+          - { name: hyper-backend-tls, os: ubuntu-latest, flags: "--features hyper-backend,tls" }
+          # The server's socket handling differs per OS: Windows has no
+          # SO_REUSEPORT (so it runs the single-acceptor path), and a bug there
+          # passed every Linux run. These rows run the unit tests, where the
+          # server tests live, with default features only.
+          - { name: default-windows, os: windows-latest, flags: "--lib" }
+          - { name: default-macos, os: macos-latest, flags: "--lib" }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -34,6 +40,19 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - run: cargo test ${{ matrix.flags }}
+      # Windows only. These three tests fail on develop (c0e30bd) on Windows,
+      # independent of this change: each expects a 408 or a whole response
+      # after a deadline and reads an empty or truncated one. They are excluded
+      # by name so that every other rfc9112 test runs there. Remove an entry
+      # when its test is fixed. `--skip` matches substrings; each name is
+      # unique in the file.
+      - name: cargo test --test rfc9112 (Windows, three known failures skipped)
+        if: matrix.os == 'windows-latest'
+        run: >
+          cargo test --test rfc9112 --
+          --skip header_timeout_408_close
+          --skip body_timeout_408_close
+          --skip a_held_response_is_never_cut_short_by_the_next_requests_body_deadline
       # These tests are ignored under `hyper-backend` because they encode a
       # documented BACKENDS.md divergence and FAIL by design today — the
       # steady state is red-but-ignored. The event worth catching is the
