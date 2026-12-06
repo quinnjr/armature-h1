@@ -1455,6 +1455,15 @@ mod tests {
         Response::text("hi")
     }
 
+    /// Answers with the name of the worker thread that served it.
+    async fn worker_name(_req: Request) -> Response {
+        let mut r = Response::new(200);
+        r.body = crate::ResponseBody::Full(Bytes::from(
+            std::thread::current().name().unwrap_or("?").to_owned(),
+        ));
+        r
+    }
+
     /// Send one request over a fresh connection and return the response bytes.
     async fn request(addr: SocketAddr, raw: &[u8]) -> io::Result<String> {
         let mut s = tokio::net::TcpStream::connect(addr).await?;
@@ -1748,7 +1757,7 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(server.serve(|| hello));
+            let _ = tx.send(server.serve(|| worker_name));
         });
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1757,8 +1766,9 @@ mod tests {
             .unwrap();
         // Bounded: a connection handed to a stuck worker is never answered,
         // and an unbounded wait would hang the suite instead of failing it.
-        let served = rt.block_on(async {
+        let (served, per_worker) = rt.block_on(async {
             let mut ok = 0;
+            let mut per_worker = std::collections::BTreeMap::new();
             for _ in 0..10 {
                 let mut set = tokio::task::JoinSet::new();
                 for _ in 0..100 {
@@ -1767,18 +1777,29 @@ mod tests {
                     });
                 }
                 while let Some(r) = set.join_next().await {
-                    if r.unwrap()
-                        .is_ok_and(|r| r.is_ok_and(|r| r.starts_with("HTTP/1.1 200 OK")))
+                    if let Ok(Ok(r)) = r.unwrap()
+                        && r.starts_with("HTTP/1.1 200 OK")
                     {
                         ok += 1;
+                        let worker = r.rsplit("\r\n\r\n").next().unwrap_or("?").to_owned();
+                        *per_worker.entry(worker).or_insert(0usize) += 1;
                     }
                 }
             }
-            ok
+            (ok, per_worker)
         });
         assert_eq!(
             served, 1000,
             "every request before the signal must be answered"
+        );
+        // The handoff is the fix, so it must be observable: were worker 0 to
+        // serve everything itself, every other assertion here would still pass.
+        // Concurrent connections beyond `HANDOFF_MARGIN` can only reach the
+        // other workers through the balance channels.
+        assert_eq!(
+            per_worker.len(),
+            16,
+            "worker 0 must hand connections to every other worker: {per_worker:?}"
         );
 
         handle.shutdown();
