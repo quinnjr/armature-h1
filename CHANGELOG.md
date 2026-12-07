@@ -7,6 +7,8 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-04
+
 ### Changed
 
 - Graceful shutdown no longer waits out `Config::shutdown_grace` for idle keep-alive connections. When shutdown begins, a connection waiting between requests closes at once, and one with a request in flight finishes it, sends the response with `Connection: close`, and closes. The grace is now only a cap for requests that do not finish. With one idle keep-alive client, `Server::serve` took the full 10 s grace to return after `shutdown()`; it now returns in under a millisecond. Applies to both the native and the `hyper-backend` paths. Connections read a worker-local shutdown flag; only the workers hold the shared shutdown channel, so no per-response read touches a cache line shared across cores.
