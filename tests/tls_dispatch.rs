@@ -256,6 +256,54 @@ fn a_stalled_tls_handshake_is_dropped_rather_than_held() {
     );
 }
 
+/// A peer that has connected but sent no byte of a ClientHello is not a request
+/// in flight, so shutdown must not wait the grace period out for it.
+#[test]
+fn shutdown_closes_a_connection_that_has_sent_no_client_hello() {
+    let cert = self_signed();
+    let server_tls = armature_h1::tls::TlsConfig::new(vec![cert.der.clone()], cert.key.clone())
+        .server_config()
+        .expect("server config");
+    let limits = Limits {
+        idle_timeout: Duration::from_secs(60),
+        header_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut cfg = test_config().with_tls(server_tls).limits(limits);
+    cfg.shutdown_grace = Duration::from_secs(3);
+    let server = Server::bind(cfg).expect("bind");
+    let addr = server.local_addr();
+    let handle = server.handle();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = server.serve_with_fallback(|| hello, Recorder::default);
+        let _ = tx.send((result, std::time::Instant::now()));
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_conn, signalled) = rt.block_on(async {
+        let s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // Let a worker accept it and start the handshake.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let signalled = std::time::Instant::now();
+        handle.shutdown();
+        (s, signalled)
+    });
+    let (result, returned) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("serve must return");
+    result.expect("a deliberate shutdown is a clean exit");
+    let took = returned.duration_since(signalled);
+    assert!(
+        took < Duration::from_secs(1),
+        "a silent connection held shutdown for {took:?}"
+    );
+}
+
 /// A client offering both must get `h2`, since the fallback exists to serve it.
 #[test]
 fn tls_alpn_prefers_h2_when_the_client_offers_both() {
