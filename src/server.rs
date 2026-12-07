@@ -9,7 +9,7 @@
 //! per-core date caches and service state safe to keep non-atomic.
 
 use crate::Limits;
-use crate::conn::ConnConfig;
+use crate::conn::{ConnConfig, LocalShutdown};
 use crate::service::{H1Service, Transport};
 use crate::tls::{H2Fallback, Preface, UpgradeConsumer, is_h2c_preface};
 use crate::write::DateCache;
@@ -21,7 +21,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpListener;
@@ -104,7 +104,19 @@ pub struct TcpConfig {
     pub backlog: i32,
     /// Use `SO_REUSEPORT` so each worker owns its own listener.
     ///
-    /// Ignored on platforms without it, which fall back to one shared listener.
+    /// With this off on Unix, the workers share one listening socket, each
+    /// accepting on its own clone of it.
+    ///
+    /// Platforms without `SO_REUSEPORT` (Windows, Solaris, illumos) ignore this
+    /// and always use a single acceptor: one listener that only worker 0
+    /// accepts on, serving each connection itself or handing it to the least
+    /// loaded worker over a channel. A clone accepting on Windows was observed
+    /// to block in `accept()` for good, so it is not an option there. That
+    /// accept path is one thread's throughput, and worker 0 is a single point
+    /// of failure: if it panics or exits before shutdown, the listener closes
+    /// with it, so the server stops (the other workers drain) and
+    /// [`Server::serve`] returns an error naming the cause, instead of
+    /// continuing without anything accepting.
     pub reuse_port: bool,
 }
 
@@ -140,7 +152,16 @@ pub struct Config {
     /// [`Config::server_name`] when you want one. A value that is not a valid
     /// field value (CR, LF, NUL) is dropped at write time.
     pub server_name: Option<Bytes>,
-    /// How long to let in-flight connections finish after a shutdown signal.
+    /// How long to let in-flight requests finish after a shutdown signal.
+    ///
+    /// A cap, not a wait: connections idle between requests close at once when
+    /// shutdown begins, and one with a request in flight answers it with
+    /// `Connection: close` and then closes. Only a request that does not finish
+    /// within this long is cut off.
+    ///
+    /// A connection that has sent only part of a request head counts as having a
+    /// request in flight. It is held until the grace ends and then closed without
+    /// a response, unless its own header deadline fires first and answers 408.
     pub shutdown_grace: Duration,
     /// Detect the h2c prior-knowledge preface on plaintext connections and route
     /// it to the HTTP/2 fallback.
@@ -253,10 +274,32 @@ impl ServerHandle {
 enum Listeners {
     /// One listener per worker, via `SO_REUSEPORT`.
     PerWorker(Vec<std::net::TcpListener>),
-    /// One shared listener, for platforms without `SO_REUSEPORT`.
+    /// One listener, accepted on by every worker through its own `try_clone`.
     ///
-    /// `TcpListener::accept` takes `&self`, so this needs no lock.
-    Shared(Arc<std::net::TcpListener>),
+    /// Used on Unix when `TcpConfig::reuse_port` is off. The clones share one
+    /// open file description, which works there.
+    Cloned(std::net::TcpListener),
+    /// One listener, for platforms without `SO_REUSEPORT` (see
+    /// [`reuse_port_supported`]).
+    ///
+    /// Only worker 0 accepts on it; the others are fed through the handoff
+    /// channels [`Balance`] already uses.
+    ///
+    /// It is not cloned per worker. Observed on Windows: a worker accepting on
+    /// a `try_clone` of the listener can block inside `accept()` for good
+    /// although the clone was set non-blocking, so it never sees shutdown and
+    /// strands every connection handed to it. A std-only repro (24 threads,
+    /// each setting its own clone non-blocking and looping on `accept`; no
+    /// tokio or mio) left a thread blocked in 9 of 10 runs. That the cause is
+    /// `WSADuplicateSocket` giving each clone its own non-blocking mode is a
+    /// guess consistent with those runs, not something they establish.
+    ///
+    /// Worker 0 is therefore a single point of failure. If it ends before
+    /// shutdown (a panic, or an early return), an [`AcceptorGuard`] signals the
+    /// same shutdown as [`ServerHandle::shutdown`], and `serve` returns an
+    /// error naming the panic rather than leaving workers alive with nothing
+    /// to accept.
+    Shared(std::net::TcpListener),
 }
 
 /// A bound, not-yet-serving server.
@@ -290,7 +333,17 @@ impl Server {
         } else {
             let l = bind_one(cfg.addr, &cfg.tcp, false)?;
             let addr = l.local_addr()?;
-            (Listeners::Shared(Arc::new(l)), addr)
+            if reuse_port_supported() {
+                // `reuse_port` was turned off: each worker accepts on a clone.
+                (Listeners::Cloned(l), addr)
+            } else {
+                tracing::debug!(
+                    workers = cfg.workers,
+                    "no SO_REUSEPORT on this platform: worker 0 accepts and hands \
+                     connections to the other workers"
+                );
+                (Listeners::Shared(l), addr)
+            }
         };
 
         let (tx, _) = watch::channel(false);
@@ -450,21 +503,29 @@ impl Server {
             Vec::new()
         };
 
-        // Each worker gets its own listener under SO_REUSEPORT, or a dup of the
-        // one shared listener where that option does not exist.
-        let mut per_worker: Vec<Option<std::net::TcpListener>> = match listeners {
+        // Each worker gets its own listener under SO_REUSEPORT, or a clone of the
+        // one listener on Unix with `reuse_port` off. Where SO_REUSEPORT does
+        // not exist, worker 0 gets the one listener and the rest `None`: they
+        // serve only what is handed to them (see `Listeners::Shared` for why
+        // the listener is not cloned).
+        let shared = matches!(listeners, Listeners::Shared(_));
+        let per_worker: Vec<Option<std::net::TcpListener>> = match listeners {
             Listeners::PerWorker(v) => v.into_iter().map(Some).collect(),
-            Listeners::Shared(shared) => (0..cfg.workers)
-                .map(|_| match shared.try_clone() {
+            Listeners::Cloned(one) => (0..cfg.workers)
+                .map(|_| match one.try_clone() {
                     Ok(l) => Some(l),
                     Err(e) => {
-                        // A missing worker beats a crashed server, so this
-                        // stays a skip rather than a hard failure — but it
-                        // must be visible, or a fleet silently runs short.
-                        tracing::warn!(error = %e, "failed to clone the shared listener for a worker; that worker will not start");
+                        // A missing acceptor beats a crashed server, so this
+                        // stays a skip rather than a hard failure, but it must
+                        // be visible. The worker still serves what the others
+                        // hand it.
+                        tracing::warn!(error = %e, "failed to clone the shared listener for a worker; that worker will not accept");
                         None
                     }
                 })
+                .collect(),
+            Listeners::Shared(l) => std::iter::once(Some(l))
+                .chain((1..cfg.workers).map(|_| None))
                 .collect(),
         };
 
@@ -491,8 +552,12 @@ impl Server {
         let (balance, mut inboxes) = Balance::new(per_worker.len(), cfg.limits.max_connections);
         let balance = Arc::new(balance);
 
+        // Set by the guard below when the accepting worker of a shared
+        // listener ends without having been told to.
+        let acceptor_failed = Arc::new(AtomicBool::new(false));
+
         let mut handles = Vec::with_capacity(cfg.workers);
-        for (worker, slot) in per_worker.iter_mut().enumerate() {
+        for (worker, std_listener) in per_worker.into_iter().enumerate() {
             let cfg = cfg.clone();
             let make = make.clone();
             let make_fallback = make_fallback.clone();
@@ -502,16 +567,23 @@ impl Server {
             let started = started.clone();
             let balance = balance.clone();
             let inbox = inboxes[worker].take();
-            let Some(std_listener) = slot.take() else {
-                // Never started, so never a handoff target either.
-                balance.retire(worker);
-                continue;
-            };
             let Some(inbox) = inbox else { continue };
+            // Only the worker that holds the one shared listener. Under
+            // `SO_REUSEPORT` every worker owns a listener, and losing one
+            // leaves the rest serving.
+            let acceptor_watch =
+                (shared && worker == 0).then(|| (tx.clone(), acceptor_failed.clone()));
 
             let spawned = std::thread::Builder::new()
                 .name(format!("h1-{worker}"))
                 .spawn(move || {
+                    // Built here, on the worker's own thread, so that it runs
+                    // when this thread ends however it ends: a panic unwinds
+                    // through it. Were it built by the spawner, a failed spawn
+                    // would drop it there and report a death that never
+                    // happened.
+                    let _acceptor_guard =
+                        acceptor_watch.map(|(tx, failed)| AcceptorGuard { tx, failed });
                     if let Some(core) = core {
                         // Best effort: a container may forbid it, and failing
                         // to pin costs locality, not correctness.
@@ -597,32 +669,79 @@ impl Server {
         }
 
         let panicked = join_all(handles);
-        if panicked > 0 {
+        if !panicked.is_empty() {
             // A panicked worker took its listener with it, so the server has
             // been serving on fewer cores than it reported ever since. Returning
             // it beats logging it and returning `Ok`: `Ok` is what a supervisor
             // reads as a clean, intentional shutdown.
             return Err(io::Error::other(format!(
-                "{panicked} worker thread(s) panicked"
+                "{} worker thread(s) panicked: {}",
+                panicked.len(),
+                panicked.join("; ")
             )));
+        }
+        if acceptor_failed.load(Ordering::Acquire) {
+            // Not a panic, so nothing above names it: the accepting worker
+            // returned early, and the guard stopped the rest.
+            return Err(io::Error::other(
+                "the worker accepting on the shared listener (h1-0) exited before shutdown, \
+                 so the server was stopped",
+            ));
         }
         Ok(())
     }
 }
 
-/// Join every worker, returning how many ended in a panic.
+/// Stops the server when the worker accepting on a shared listener ends.
 ///
-/// The count is the whole point: `let _ = h.join()` discards the one signal
-/// there is that a worker died rather than stopped.
-fn join_all(handles: Vec<std::thread::JoinHandle<()>>) -> usize {
-    let mut panicked = 0;
+/// That worker holds the only listener (see `Listeners::Shared`). When it dies
+/// the listener closes with it while every other worker stays alive, parked
+/// on a handoff channel nothing feeds any more: the server accepts nothing,
+/// `serve` blocks in `join`, and a supervisor sees a healthy process. The
+/// guard turns that into the same shutdown [`ServerHandle::shutdown`]
+/// signals, so the other workers drain and `serve` returns an error.
+struct AcceptorGuard {
+    tx: watch::Sender<bool>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Drop for AcceptorGuard {
+    fn drop(&mut self) {
+        // The worker only leaves its loop after seeing the signal, so a clean
+        // stop finds it already set. Anything else is a death.
+        if !*self.tx.borrow() {
+            self.failed.store(true, Ordering::Release);
+            tracing::error!(
+                panicking = std::thread::panicking(),
+                "the worker accepting on the shared listener exited before shutdown; \
+                 nothing can accept any more, so the server is stopping"
+            );
+        }
+        let _ = self.tx.send_replace(true);
+    }
+}
+
+/// Join every worker, returning one `"<thread>: <panic message>"` entry for
+/// each that ended in a panic.
+///
+/// The entries are the whole point: `let _ = h.join()` discards the one signal
+/// there is that a worker died rather than stopped, and the message is what
+/// lets the caller's error say which worker and why.
+fn join_all(handles: Vec<std::thread::JoinHandle<()>>) -> Vec<String> {
+    let mut panicked = Vec::new();
     for h in handles {
-        if h.join().is_err() {
-            panicked += 1;
+        let name = h.thread().name().unwrap_or("worker").to_owned();
+        if let Err(payload) = h.join() {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic payload".to_owned());
+            panicked.push(format!("{name}: {message}"));
         }
     }
-    if panicked > 0 {
-        tracing::error!(panicked, "worker thread(s) panicked");
+    if !panicked.is_empty() {
+        tracing::error!(panicked = ?panicked, "worker thread(s) panicked");
     }
     panicked
 }
@@ -844,8 +963,11 @@ impl Balance {
 }
 
 /// One worker's accept loop.
+///
+/// `std_listener` is `None` for a worker that accepts nothing itself and serves
+/// only the connections handed to it (see `Listeners::Shared`).
 async fn worker_loop<F, S, G, H, U, C>(
-    std_listener: std::net::TcpListener,
+    std_listener: Option<std::net::TcpListener>,
     make: F,
     make_fallback: G,
     make_upgrade: U,
@@ -865,17 +987,21 @@ async fn worker_loop<F, S, G, H, U, C>(
         started,
         peers: Peers { balance, mut inbox },
     } = startup;
-    std_listener.set_nonblocking(true).ok();
-    let listener = match TcpListener::from_std(std_listener) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                worker,
-                "worker could not register its listener and will not serve"
-            );
-            return;
-        }
+    // The listener arrives non-blocking: `bind_one` sets that, and a failure to
+    // is a startup error from `Server::bind`.
+    let listener = match std_listener {
+        None => None,
+        Some(l) => match TcpListener::from_std(l) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    worker,
+                    "worker could not register its listener and will not serve"
+                );
+                return;
+            }
+        },
     };
     // Announced before the shutdown flag is ever read, so a server stopped
     // before it started still counts every worker as having started — the check
@@ -897,6 +1023,9 @@ async fn worker_loop<F, S, G, H, U, C>(
         tick: cfg.tick,
         server_name: cfg.server_name.clone(),
     });
+    // The one flag this worker's connections read. Only this function holds a
+    // receiver of the shared channel; see `LocalShutdown`.
+    let shutdown = LocalShutdown::new();
     let ctx = Rc::new(WorkerCtx {
         service: Rc::new(make()),
         fallback: Rc::new(make_fallback()),
@@ -904,6 +1033,7 @@ async fn worker_loop<F, S, G, H, U, C>(
         conn_cfg,
         date: Rc::new(RefCell::new(DateCache::new())),
         cfg: cfg.clone(),
+        shutdown: shutdown.clone(),
     });
 
     let local = tokio::task::LocalSet::new();
@@ -1026,7 +1156,7 @@ async fn worker_loop<F, S, G, H, U, C>(
                     // close them.
                     () = tokio::time::sleep(FULL_RECHECK),
                         if balance.count(worker) >= max_connections => {}
-                    accepted = listener.accept() => {
+                    accepted = accept_on(listener.as_ref()) => {
                         let (stream, peer) = match accepted {
                             Ok(pair) => pair,
                             Err(e) if !accept_backoff_warranted(&e) => {
@@ -1108,6 +1238,11 @@ async fn worker_loop<F, S, G, H, U, C>(
         })
         .await;
 
+    // Passed on to this worker's connections. From here they wind down on their
+    // own, reading a flag no other thread touches. Set before the drain below,
+    // and so also for a connection adopted from the inbox after this point.
+    shutdown.trigger();
+
     // No new connections for this worker from here on, its own or handed over:
     // retired, it is never picked, and a sender racing the close gets its
     // connection back and serves it itself. Connections already queued were
@@ -1142,6 +1277,16 @@ async fn worker_loop<F, S, G, H, U, C>(
     let _ = tokio::time::timeout(cfg.shutdown_grace, local).await;
 }
 
+/// Accept on `listener`, or never complete for a worker that has none.
+async fn accept_on(
+    listener: Option<&TcpListener>,
+) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// One open connection's claim on its worker's [`Limits::max_connections`].
 struct ConnSlot {
     balance: Arc<Balance>,
@@ -1173,6 +1318,8 @@ struct WorkerCtx<S, H, C> {
     conn_cfg: Rc<ConnConfig>,
     date: Rc<RefCell<DateCache>>,
     cfg: Rc<Config>,
+    /// This worker's shutdown flag, for each connection to wind itself down by.
+    shutdown: LocalShutdown,
 }
 
 /// Decide what protocol a connection speaks, then serve or hand it off.
@@ -1197,8 +1344,26 @@ async fn dispatch<S, H, C>(
         // that connects and then says nothing — or stops halfway through a
         // ClientHello — holds a task and an fd for as long as it likes, and
         // under `SO_REUSEPORT` it can aim every such socket at one worker.
-        let handshake =
-            tokio::time::timeout(ctx.cfg.limits.header_timeout, acceptor.accept(stream));
+        //
+        // One deadline from the accept, covering the wait for the first byte
+        // too, and a worker that is shutting down closes a connection that has
+        // sent nothing instead of waiting out the grace period for it.
+        let deadline = header_deadline(ctx.cfg.limits.header_timeout);
+        match tokio::time::timeout_at(deadline, first_byte_or_shutdown(&stream, &ctx.shutdown))
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                tracing::debug!(
+                    %peer,
+                    timeout = ?ctx.cfg.limits.header_timeout,
+                    "TLS handshake timed out"
+                );
+                return;
+            }
+        }
+        let handshake = tokio::time::timeout_at(deadline, acceptor.accept(stream));
         // Neither a failed handshake nor an expired one is a protocol error we
         // can report over HTTP; the peer gets a TLS alert from rustls, or
         // nothing at all, and the socket closes. That is the right answer for
@@ -1235,7 +1400,7 @@ async fn dispatch<S, H, C>(
     }
 
     if ctx.cfg.detect_h2c {
-        match peek_preface(stream, &ctx.cfg).await {
+        match peek_preface(stream, &ctx.cfg, &ctx.shutdown).await {
             Some((stream, buffered, Preface::Http2)) => {
                 // The preface is part of the HTTP/2 stream and cannot be re-read
                 // from the socket, so it must travel with the connection.
@@ -1254,27 +1419,69 @@ async fn dispatch<S, H, C>(
     serve_h1(stream, &ctx, Bytes::new(), peer).await;
 }
 
+/// The instant `after` from now, for a deadline that spans several awaits.
+///
+/// Checked, as `tokio::time::timeout` is: `Duration::MAX` is how an embedder
+/// switches a deadline off, and a plain `+` would panic on it.
+fn header_deadline(after: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(after)
+        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30))
+}
+
+/// Wait until `stream` has something to read, or the worker is shutting down
+/// first. `false` means shutdown, with nothing to read.
+///
+/// A connection that has sent no byte yet is not a request in flight, so it
+/// does not hold shutdown for the grace period. Shutdown is only believed after
+/// one yield, so the reactor is polled and a byte that is already on the socket
+/// is seen: that connection is in flight, and is served.
+async fn first_byte_or_shutdown(stream: &tokio::net::TcpStream, shutdown: &LocalShutdown) -> bool {
+    // `peek`, not `readable`: readiness can be reported spuriously (observed on
+    // Windows, where a fresh socket looked readable at once), whereas `peek`,
+    // like a read, waits until there is a byte or the peer has closed. It takes
+    // nothing off the socket.
+    let mut byte = [0u8; 1];
+    tokio::select! {
+        biased;
+        _ = stream.peek(&mut byte) => return true,
+        () = shutdown.signalled() => {}
+    }
+    tokio::task::yield_now().await;
+    tokio::select! {
+        biased;
+        _ = stream.peek(&mut byte) => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
 /// Read just enough to classify a plaintext connection.
 ///
 /// Returns `None` if the peer closed or errored before deciding. `NeedMore` at
 /// EOF is reported as `Http1`, so a client that opens a connection and says
 /// nothing is handled by the HTTP/1 path's idle timeout rather than being routed
 /// to a fallback that has no bytes to work with.
+///
+/// Also `None` when the worker begins shutting down before the peer has sent a
+/// single byte: nothing is in flight on such a connection. Once a byte has
+/// arrived the connection is classified and served as usual.
 async fn peek_preface(
     mut stream: tokio::net::TcpStream,
     cfg: &Config,
+    shutdown: &LocalShutdown,
 ) -> Option<(tokio::net::TcpStream, Bytes, Preface)> {
     let mut buf = BytesMut::with_capacity(crate::tls::H2C_PREFACE.len());
     // One deadline for the whole preface, not one per read: re-arming per read
     // let a peer dribble a matching byte every `header_timeout` and hold the
     // connection slot for 24 of them.
     //
-    // Checked, as `tokio::time::timeout` is: `Duration::MAX` is how an embedder
-    // switches the deadline off, and a plain `+` would panic on it.
-    let now = tokio::time::Instant::now();
-    let deadline = now
-        .checked_add(cfg.limits.header_timeout)
-        .unwrap_or_else(|| now + Duration::from_secs(86_400 * 365 * 30));
+    let deadline = header_deadline(cfg.limits.header_timeout);
+    // Nothing has arrived yet, so nothing is in flight: a shutdown ends the
+    // wait. From the first byte on, the connection is served.
+    match tokio::time::timeout_at(deadline, first_byte_or_shutdown(&stream, shutdown)).await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return None,
+    }
     loop {
         match is_h2c_preface(&buf) {
             Preface::NeedMore => {}
@@ -1306,13 +1513,14 @@ where
     //
     // An upgraded transport goes to the connection consumer, which is
     // `CloseUpgrade` unless the caller plugged one in via `serve_with`.
-    let served = crate::backend::serve_connection(
+    let served = crate::backend::serve_connection_until_shutdown(
         io,
         ctx.service.clone(),
         ctx.conn_cfg.clone(),
         ctx.date.clone(),
         buffered,
         Some(peer),
+        ctx.shutdown.clone(),
     )
     .await;
 
@@ -1409,6 +1617,10 @@ fn bind_one(
 
     // Nagle is disabled on each accepted stream in `worker_loop`, which is where
     // it actually governs response latency.
+    // Non-blocking here, where a failure is a `bind` error naming its cause. A
+    // listener that stayed blocking would park its worker in `accept()` past
+    // any shutdown signal, and on the shared path it is the only one there is.
+    socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(tcp.backlog)?;
     Ok(socket.into())
@@ -1442,6 +1654,15 @@ mod tests {
 
     async fn hello(_req: Request) -> Response {
         Response::text("hi")
+    }
+
+    /// Answers with the name of the worker thread that served it.
+    async fn worker_name(_req: Request) -> Response {
+        let mut r = Response::new(200);
+        r.body = crate::ResponseBody::Full(Bytes::from(
+            std::thread::current().name().unwrap_or("?").to_owned(),
+        ));
+        r
     }
 
     /// Send one request over a fresh connection and return the response bytes.
@@ -1713,6 +1934,506 @@ mod tests {
         );
     }
 
+    /// With one listening socket shared by the workers (`reuse_port` turned off,
+    /// or no `SO_REUSEPORT` on Windows, Solaris and illumos), a shutdown after
+    /// traffic must still stop every one of them. Windows runs this on the
+    /// single-acceptor path, Unix on cloned listeners.
+    ///
+    /// Each worker used to accept on its own `try_clone` of that socket.
+    /// Observed on Windows: with many clones racing for incoming connections, a
+    /// worker can end up inside a *blocking* `accept()`. It never returns to
+    /// its runtime, never sees the signal, never serves the connections handed
+    /// to it, and `serve` blocks in `join` for good. Many workers and many
+    /// connections make that near certain there. On Linux the clones share one
+    /// file description, so the old code passes this too; the test guards the
+    /// shared-listener path in general, and the handoff assertion (single
+    /// acceptor only) keeps it from quietly serving everything itself.
+    #[test]
+    fn shutdown_after_traffic_on_a_shared_listener_stops_every_worker() {
+        let mut cfg = test_config(16);
+        cfg.tcp.reuse_port = false;
+        let server = Server::bind(cfg).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(server.serve(|| worker_name));
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Bounded: a connection handed to a stuck worker is never answered,
+        // and an unbounded wait would hang the suite instead of failing it.
+        let (served, per_worker) = rt.block_on(async {
+            let mut ok = 0;
+            let mut per_worker = std::collections::BTreeMap::new();
+            for _ in 0..10 {
+                let mut set = tokio::task::JoinSet::new();
+                for _ in 0..100 {
+                    set.spawn(async move {
+                        tokio::time::timeout(Duration::from_secs(5), request(addr, GET)).await
+                    });
+                }
+                while let Some(r) = set.join_next().await {
+                    if let Ok(Ok(r)) = r.unwrap()
+                        && r.starts_with("HTTP/1.1 200 OK")
+                    {
+                        ok += 1;
+                        let worker = r.rsplit("\r\n\r\n").next().unwrap_or("?").to_owned();
+                        *per_worker.entry(worker).or_insert(0usize) += 1;
+                    }
+                }
+            }
+            (ok, per_worker)
+        });
+        assert_eq!(
+            served, 1000,
+            "every request before the signal must be answered"
+        );
+        // On the single-acceptor path the handoff is the fix, so it must be
+        // observable: were worker 0 to serve everything itself, every other
+        // assertion here would still pass. Concurrent connections beyond
+        // `HANDOFF_MARGIN` can only reach the other workers through the balance
+        // channels. Where the workers accept on clones instead, the kernel
+        // decides who gets what and nothing is promised about the spread.
+        if !reuse_port_supported() {
+            assert_eq!(
+                per_worker.len(),
+                16,
+                "worker 0 must hand connections to every other worker: {per_worker:?}"
+            );
+        }
+
+        handle.shutdown();
+        let result = rx.recv_timeout(Duration::from_secs(2)).expect(
+            "serve must return within 2s of shutdown; a worker that never saw \
+             the signal is still blocked in accept",
+        );
+        result.expect("a deliberate shutdown is a clean exit");
+    }
+
+    /// A panic in the one worker that accepts on a shared listener must stop
+    /// the server, not leave it up and deaf.
+    ///
+    /// Panics in a handler are caught by tokio and never reach the worker
+    /// thread, so the panic is injected where it can: in the service factory,
+    /// which runs on the worker's own thread once the worker has registered its
+    /// listener. Worker 0 then drops the only listener while the other workers
+    /// stay alive, so without a stop signal `serve` blocks in `join` for good
+    /// with nothing accepting.
+    #[test]
+    #[cfg_attr(
+        all(unix, not(target_os = "solaris"), not(target_os = "illumos")),
+        ignore = "the single acceptor only runs where SO_REUSEPORT is unsupported"
+    )]
+    fn a_panic_in_the_accepting_worker_stops_a_shared_listener_server() {
+        let mut cfg = test_config(4);
+        cfg.tcp.reuse_port = false;
+        let server = Server::bind(cfg).expect("bind");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(server.serve(|| {
+                if std::thread::current().name() == Some("h1-0") {
+                    panic!("injected accept-worker panic");
+                }
+                hello
+            }));
+        });
+
+        let result = rx.recv_timeout(Duration::from_secs(5)).expect(
+            "serve must return after the accepting worker dies; the other \
+             workers have nothing to serve and nothing feeding them",
+        );
+        let err = result.expect_err("a dead acceptor is not a clean exit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("h1-0") && msg.contains("injected accept-worker panic"),
+            "the error must name the worker and the panic: {msg}"
+        );
+    }
+
+    /// Config for the graceful-shutdown tests: deadlines long enough that none
+    /// of them can be what ends a connection.
+    fn graceful_config(reuse_port: bool, grace: Duration) -> Config {
+        let mut cfg = test_config(2).limits(Limits {
+            idle_timeout: Duration::from_secs(60),
+            header_timeout: Duration::from_secs(60),
+            ..Default::default()
+        });
+        cfg.tcp.reuse_port = reuse_port;
+        cfg.shutdown_grace = grace;
+        cfg
+    }
+
+    /// Run `serve` on its own thread. The receiver yields its result and the
+    /// instant it returned.
+    fn serve_in_background<F, S>(
+        server: Server,
+        make: F,
+    ) -> std::sync::mpsc::Receiver<(io::Result<()>, std::time::Instant)>
+    where
+        F: Fn() -> S + Send + Clone + 'static,
+        S: H1Service + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = server.serve(make);
+            let _ = tx.send((result, std::time::Instant::now()));
+        });
+        rx
+    }
+
+    fn current_thread_rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Read from `s` until what has arrived ends with `suffix`.
+    async fn read_until_suffix(s: &mut tokio::net::TcpStream, suffix: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !out.ends_with(suffix) {
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut chunk))
+                .await
+                .expect("the response must arrive")
+                .expect("read");
+            assert_ne!(n, 0, "closed before the response ended: {out:?}");
+            out.extend_from_slice(&chunk[..n]);
+        }
+        out
+    }
+
+    const KEEP_ALIVE_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+
+    /// One idle keep-alive connection, then shutdown: how long `serve` takes to
+    /// return, and whether the server closed the connection.
+    fn idle_keep_alive_shutdown(reuse_port: bool) -> Duration {
+        let server =
+            Server::bind(graceful_config(reuse_port, Duration::from_secs(10))).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        let signalled = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(KEEP_ALIVE_GET).await.unwrap();
+            // The response is in: the connection is now idle between requests.
+            let out = read_until_suffix(&mut s, b"hi").await;
+            assert!(out.starts_with(b"HTTP/1.1 200 OK"));
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            let mut buf = [0u8; 16];
+            let n = tokio::time::timeout(Duration::from_secs(15), s.read(&mut buf))
+                .await
+                .expect("an idle connection must be closed when shutdown begins")
+                // A reset is a close too.
+                .unwrap_or(0);
+            assert_eq!(n, 0, "nothing more is owed on an idle connection");
+            signalled
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(15))
+            .expect("serve must return");
+        result.expect("a deliberate shutdown is a clean exit");
+        returned.duration_since(signalled)
+    }
+
+    /// Graceful shutdown closes connections that are idle between requests at
+    /// once. The grace period is a cap for requests in flight, not a wait for
+    /// keep-alive clients to leave: with one idle connection open `serve` used
+    /// to take the whole grace (10 s).
+    #[test]
+    fn shutdown_closes_an_idle_keep_alive_connection_at_once() {
+        let took = idle_keep_alive_shutdown(true);
+        eprintln!("idle keep-alive shutdown took {took:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// The same, on the shared-listener path, where the connection may live on
+    /// a worker other than the one that accepted it.
+    #[test]
+    fn shutdown_closes_an_idle_keep_alive_connection_at_once_on_a_shared_listener() {
+        let took = idle_keep_alive_shutdown(false);
+        eprintln!("idle keep-alive shutdown (shared listener) took {took:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Connections must not hold the server's shared shutdown channel.
+    ///
+    /// Every clone of a `watch::Receiver` reads one `RwLock` and waits on one
+    /// `Notify` mutex that all cores share, so a receiver per connection puts a
+    /// shared cache line on the per-response path. Only the workers may hold
+    /// one; each connection reads a worker-local flag instead.
+    #[test]
+    fn open_connections_do_not_hold_the_shared_shutdown_receiver() {
+        let server = Server::bind(graceful_config(true, Duration::from_secs(10))).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        rt.block_on(async {
+            // Let both workers subscribe, then count the baseline.
+            let mut baseline = handle.tx.receiver_count();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let now = handle.tx.receiver_count();
+                if now == baseline {
+                    break;
+                }
+                baseline = now;
+            }
+
+            let mut open = Vec::new();
+            for _ in 0..16 {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(KEEP_ALIVE_GET).await.unwrap();
+                let out = read_until_suffix(&mut s, b"hi").await;
+                assert!(out.starts_with(b"HTTP/1.1 200 OK"));
+                open.push(s);
+            }
+            assert_eq!(
+                handle.tx.receiver_count(),
+                baseline,
+                "16 open keep-alive connections must not each hold a receiver"
+            );
+            handle.shutdown();
+        });
+        let (result, _) = done.recv_timeout(Duration::from_secs(15)).expect("serve");
+        result.expect("a deliberate shutdown is a clean exit");
+    }
+
+    /// A connection that has sent no byte yet is not in flight.
+    ///
+    /// Under `detect_h2c` the server reads up to 24 bytes before it knows what
+    /// protocol the peer speaks. A peer that connects and says nothing used to
+    /// hold that read, and so the shutdown, for the whole grace period.
+    #[test]
+    fn shutdown_closes_a_silent_connection_waiting_for_the_h2c_preface() {
+        let grace = Duration::from_secs(3);
+        let server = Server::bind(graceful_config(true, grace).detect_h2c(true)).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        let (_conn, signalled) = rt.block_on(async {
+            let s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // Let a worker accept it and start waiting on the preface.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            (s, signalled)
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("serve must return");
+        result.expect("a deliberate shutdown is a clean exit");
+        let took = returned.duration_since(signalled);
+        eprintln!("silent h2c connection shutdown took {took:?}");
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Once the first byte of the preface has arrived the connection is in
+    /// flight, shutdown or not: it is classified and served.
+    #[test]
+    fn a_request_whose_first_bytes_arrived_before_shutdown_is_still_served_under_h2c() {
+        let server = Server::bind(graceful_config(true, Duration::from_secs(5)).detect_h2c(true))
+            .expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            // Shorter than the 24-byte preface, so the server is still
+            // deciding when the signal lands.
+            s.write_all(b"GET / HT").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            handle.shutdown();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            s.write_all(b"TP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+                .await
+                .expect("the server must answer and close")
+                .expect("read");
+            let out = String::from_utf8_lossy(&out).to_ascii_lowercase();
+            assert!(out.starts_with("http/1.1 200 ok"), "{out}");
+            assert!(out.contains("connection: close\r\n"), "{out}");
+        });
+        let (result, _) = done.recv_timeout(Duration::from_secs(10)).expect("serve");
+        result.expect("a deliberate shutdown is a clean exit");
+    }
+
+    /// A partly received request head counts as in flight: the connection is
+    /// held until the grace ends, then closed without a response. This pins the
+    /// behavior `Config::shutdown_grace` documents.
+    #[test]
+    fn a_partial_request_head_is_held_until_the_grace_then_closed_unanswered() {
+        let grace = Duration::from_millis(600);
+        let server = Server::bind(graceful_config(true, grace)).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, || hello);
+
+        let rt = current_thread_rt();
+        let (out, signalled, closed) = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET / HTTP/1.1\r\nHo").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+                .await
+                .expect("the connection must be closed when the grace ends")
+                .unwrap_or(0);
+            (out, signalled, std::time::Instant::now())
+        });
+        let (result, _) = done.recv_timeout(Duration::from_secs(10)).expect("serve");
+        result.expect("a deliberate shutdown is a clean exit");
+        assert!(out.is_empty(), "no response is owed: {out:?}");
+        let held = closed.duration_since(signalled);
+        assert!(held >= grace - Duration::from_millis(50), "held {held:?}");
+        assert!(held < grace + Duration::from_secs(2), "held {held:?}");
+    }
+
+    /// A handler that blocks until released, and a signal that it has started.
+    fn gated_service(
+        started: &Arc<tokio::sync::Notify>,
+        release: &Arc<tokio::sync::Notify>,
+    ) -> impl Fn() -> Gated + Send + Clone + 'static {
+        let (started, release) = (started.clone(), release.clone());
+        move || Gated {
+            started: started.clone(),
+            release: release.clone(),
+        }
+    }
+
+    struct Gated {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl H1Service for Gated {
+        type Future = Pin<Box<dyn Future<Output = Response>>>;
+
+        fn call(&self, _req: Request) -> Self::Future {
+            let (started, release) = (self.started.clone(), self.release.clone());
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Response::text("hi")
+            })
+        }
+    }
+
+    /// A request in flight when shutdown begins finishes, is answered with
+    /// `Connection: close`, and the server stops right after instead of
+    /// waiting for the keep-alive connection to be reused.
+    #[test]
+    fn shutdown_lets_an_in_flight_request_finish_and_closes_after_it() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // One worker, so the idle connection below lives on the same worker as
+        // the one in flight.
+        let cfg = graceful_config(true, Duration::from_secs(10)).workers(1);
+        let server = Server::bind(cfg).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, gated_service(&started, &release));
+
+        let rt = current_thread_rt();
+        let finished = rt.block_on(async {
+            // Connected, but no request: idle, and closed once the worker has
+            // seen the signal.
+            let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(KEEP_ALIVE_GET).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("the handler must start");
+            handle.shutdown();
+            // The signal reaches a connection through its worker. A response
+            // finished before the worker has seen it is written without
+            // `Connection: close` (the connection still closes, as idle, right
+            // after), so release the handler only once the worker has seen it:
+            // the idle connection closing is that proof.
+            let mut buf = [0u8; 1];
+            let n = tokio::time::timeout(Duration::from_secs(5), idle.read(&mut buf))
+                .await
+                .expect("the idle connection must close at shutdown")
+                .unwrap_or(0);
+            assert_eq!(n, 0);
+            assert!(
+                done.try_recv().is_err(),
+                "serve must wait for the request in flight"
+            );
+            release.notify_one();
+            // Ends at EOF: the server closes after this response.
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+                .await
+                .expect("the server must close after the in-flight response")
+                .expect("read");
+            let out = String::from_utf8_lossy(&out).to_ascii_lowercase();
+            assert!(out.starts_with("http/1.1 200 ok"), "{out}");
+            assert!(out.contains("connection: close\r\n"), "{out}");
+            assert!(out.ends_with("hi"), "{out}");
+            std::time::Instant::now()
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("serve must return once the request has been answered");
+        result.expect("a deliberate shutdown is a clean exit");
+        assert!(
+            returned.saturating_duration_since(finished) < Duration::from_secs(1),
+            "serve lingered after the last connection closed"
+        );
+    }
+
+    /// The grace period still bounds a request that never finishes.
+    #[test]
+    fn shutdown_grace_still_bounds_a_request_that_never_finishes() {
+        let grace = Duration::from_millis(500);
+        let started = Arc::new(tokio::sync::Notify::new());
+        // Never notified: the handler stays pending until it is dropped.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let server = Server::bind(graceful_config(true, grace)).expect("bind");
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let done = serve_in_background(server, gated_service(&started, &release));
+
+        let rt = current_thread_rt();
+        let (_conn, signalled) = rt.block_on(async {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(KEEP_ALIVE_GET).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), started.notified())
+                .await
+                .expect("the handler must start");
+            let signalled = std::time::Instant::now();
+            handle.shutdown();
+            (s, signalled)
+        });
+        let (result, returned) = done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the grace period must bound the drain");
+        result.expect("a deliberate shutdown is a clean exit");
+        let took = returned.duration_since(signalled);
+        assert!(took >= grace, "returned before the grace elapsed: {took:?}");
+        assert!(took < grace + Duration::from_secs(2), "took {took:?}");
+    }
+
     /// Fires a shutdown from inside `serve`'s own spawn loop.
     ///
     /// `serve_with` clones the service factory once per worker, before that
@@ -1932,7 +2653,7 @@ mod tests {
             ..Default::default()
         });
         let started = std::time::Instant::now();
-        let got = peek_preface(stream, &cfg).await;
+        let got = peek_preface(stream, &cfg, &LocalShutdown::new()).await;
         assert!(
             got.is_none(),
             "an undecided preface past the deadline is dropped"
@@ -2058,6 +2779,7 @@ mod tests {
             .build()
             .unwrap();
         let listener = std::net::TcpListener::bind(loopback()).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let (balance, mut inboxes) = Balance::new(1, 10);
         let balance = Arc::new(balance);
         let inbox = inboxes[0].take().unwrap();
@@ -2080,7 +2802,7 @@ mod tests {
             ..Default::default()
         });
         rt.block_on(worker_loop(
-            listener,
+            Some(listener),
             || hello,
             || CloseH2,
             || CloseUpgrade,
@@ -2150,7 +2872,7 @@ mod tests {
             header_timeout: Duration::MAX,
             ..Default::default()
         });
-        let got = peek_preface(stream, &cfg).await;
+        let got = peek_preface(stream, &cfg, &LocalShutdown::new()).await;
         assert!(matches!(got, Some((_, _, Preface::Http1))));
         drop(client.await);
     }

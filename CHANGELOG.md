@@ -7,6 +7,21 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ## [Unreleased]
 
+### Changed
+
+- Graceful shutdown no longer waits out `Config::shutdown_grace` for idle keep-alive connections. When shutdown begins, a connection waiting between requests closes at once, and one with a request in flight finishes it, sends the response with `Connection: close`, and closes. The grace is now only a cap for requests that do not finish. With one idle keep-alive client, `Server::serve` took the full 10 s grace to return after `shutdown()`; it now returns in under a millisecond. Applies to both the native and the `hyper-backend` paths. Connections read a worker-local shutdown flag; only the workers hold the shared shutdown channel, so no per-response read touches a cache line shared across cores.
+
+### Documentation
+
+- `Config::shutdown_grace` now states that a connection with a partly received request head counts as in flight: it is held until the grace ends and then closed without a response.
+
+### Fixed
+
+- Where `SO_REUSEPORT` is unsupported (Windows, Solaris, illumos), only worker 0 now accepts on the listener and the other workers serve the connections it hands them. Every worker used to accept on its own `try_clone` of the socket. On Windows a worker accepting on such a clone was observed to block inside `accept()` for good, even though the clone was set non-blocking; a std-only repro without tokio reproduces it (the exact cause is not established, possibly `WSADuplicateSocket` clones not sharing a non-blocking mode). That worker never saw `ServerHandle::shutdown`, `Server::serve` never returned, and the connections handed to it were never answered. Unix is unaffected: with `TcpConfig::reuse_port = false` each worker still accepts on its own clone of one shared listener.
+- On that single-acceptor path, worker 0 is the only holder of the listener. If it panics or exits before shutdown, the server now stops and `Server::serve` returns an error naming the cause, instead of leaving the other workers running with nothing accepting.
+- A connection that has sent no byte yet no longer holds shutdown for the whole `Config::shutdown_grace`: with `detect_h2c` it is closed while it waits for the HTTP/2 preface, and with TLS while it waits for the ClientHello. A connection that has sent a byte is in flight and is served as before. With one silent `detect_h2c` client, `Server::serve` took the full 3 s grace to return; it now returns in milliseconds.
+- `Server::bind` now fails if it cannot set a listener non-blocking; the worker used to ignore that error. The server logs at `debug!` when it takes the single-acceptor path.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed

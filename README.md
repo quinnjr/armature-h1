@@ -77,8 +77,13 @@ keep-alive connections can leave one core with twice another's share; so a
 worker that accepts while holding at least two more open connections than the
 least loaded one it finds hands the socket to that one before serving
 anything. Once a connection is being served it never
-migrates cores. Windows, Solaris, and illumos fall back to duplicated handles on
-one shared listener, balanced the same way.
+migrates cores. Windows, Solaris, and illumos fall back to one listener that only
+the first worker accepts on, handing connections to the others the same way.
+That worker is then the only acceptor, and a single point of failure: if it
+panics, `Server::serve` stops the other workers and returns an error naming
+the panic, rather than running with nothing accepting. On Unix, setting
+`TcpConfig::reuse_port = false` keeps one listener shared by every worker, each
+accepting on its own clone of it, balanced the same way.
 
 Because nothing migrates, per-core state needs no synchronization: the `Date`
 cache, route caches, and your own service state are all plain

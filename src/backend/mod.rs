@@ -11,6 +11,7 @@ pub(crate) mod hyper;
 pub(crate) mod native;
 
 use crate::conn::ConnConfig;
+use crate::conn::LocalShutdown;
 use crate::service::{H1Service, Upgraded};
 use crate::write::DateCache;
 use bytes::Bytes;
@@ -30,6 +31,10 @@ pub(crate) trait Backend {
     ///
     /// `peer` is stamped onto every request served here, and is `None` for a
     /// transport with no address to report.
+    ///
+    /// Once `shutdown` is set, a connection idle between requests closes at
+    /// once, and one with a request in flight finishes it, answers with
+    /// `Connection: close`, and closes. `None` never shuts down on its own.
     fn serve<IO, S>(
         io: IO,
         service: Rc<S>,
@@ -37,6 +42,7 @@ pub(crate) trait Backend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
+        shutdown: Option<LocalShutdown>,
     ) -> impl Future<Output = io::Result<Option<Upgraded>>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -66,7 +72,25 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + 'static,
     S: H1Service + 'static,
 {
-    ActiveBackend::serve(io, service, cfg, date, buffered, peer).await
+    ActiveBackend::serve(io, service, cfg, date, buffered, peer, None).await
+}
+
+/// [`serve_connection`] for a connection that belongs to a [`crate::Server`]:
+/// it winds down when `shutdown` is set instead of living out its keep-alive.
+pub(crate) async fn serve_connection_until_shutdown<IO, S>(
+    io: IO,
+    service: Rc<S>,
+    cfg: Rc<ConnConfig>,
+    date: Rc<RefCell<DateCache>>,
+    buffered: Bytes,
+    peer: Option<SocketAddr>,
+    shutdown: LocalShutdown,
+) -> io::Result<Option<Upgraded>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + 'static,
+    S: H1Service + 'static,
+{
+    ActiveBackend::serve(io, service, cfg, date, buffered, peer, Some(shutdown)).await
 }
 
 #[cfg(test)]

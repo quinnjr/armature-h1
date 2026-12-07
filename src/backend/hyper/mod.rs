@@ -33,7 +33,7 @@ pub(crate) mod io;
 
 use super::Backend;
 use crate::Version;
-use crate::conn::ConnConfig;
+use crate::conn::{ConnConfig, LocalShutdown, shutdown_signalled};
 use crate::deadline::ConnDeadline;
 use crate::header::HeaderVec;
 use crate::limits::Limits;
@@ -43,9 +43,12 @@ use bridge::Bridge;
 use bytes::Bytes;
 use io::{HyperIo, IoShared, SharedIo};
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::io as stdio;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -423,6 +426,7 @@ impl Backend for HyperBackend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
+        shutdown: Option<LocalShutdown>,
     ) -> stdio::Result<Option<Upgraded>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -486,7 +490,49 @@ impl Backend for HyperBackend {
         // connection can be dropped (408 path) or consumed (upgrade path)
         // afterwards.
         let result = {
-            let fut = std::future::poll_fn(|cx| conn.poll_without_shutdown(cx));
+            // Shutdown is polled from inside the connection's own poll, after
+            // it, because `graceful_shutdown` needs the connection that the
+            // future below already borrows. hyper then does what the native
+            // loop does: an idle connection closes, one with a request in
+            // flight finishes it with `Connection: close`. Polling the
+            // connection first means a request already readable when the
+            // signal lands is read, and counts as in flight.
+            let signalled = shutdown_signalled(shutdown.as_ref());
+            tokio::pin!(signalled);
+            let mut draining = false;
+            // Set while a shutdown that found the connection idle is given one
+            // yield before acting on it, so the reactor is polled and a request
+            // already on the socket is read first (and so in flight, not
+            // idle) — see the native loop's shutdown arm.
+            let mut settle: Option<Pin<Box<dyn Future<Output = ()>>>> = None;
+            let fut = std::future::poll_fn(|cx| {
+                if !draining {
+                    if settle.is_none() && signalled.as_mut().poll(cx).is_ready() {
+                        if clock.phase() == Phase::Idle {
+                            settle = Some(Box::pin(tokio::task::yield_now()));
+                        } else {
+                            // In flight: before the connection is polled, so
+                            // that a response it is about to write already
+                            // carries `Connection: close`.
+                            draining = true;
+                            Pin::new(&mut conn).graceful_shutdown();
+                        }
+                    }
+                    if let Some(s) = settle.as_mut()
+                        && s.as_mut().poll(cx).is_ready()
+                    {
+                        settle = None;
+                        if let Poll::Ready(r) = conn.poll_without_shutdown(cx) {
+                            return Poll::Ready(r);
+                        }
+                        draining = true;
+                        Pin::new(&mut conn).graceful_shutdown();
+                    }
+                }
+                // Also what registers the waker against the state
+                // `graceful_shutdown` just left the connection in.
+                conn.poll_without_shutdown(cx)
+            });
             tokio::pin!(fut);
             tokio::select! {
                 biased;
@@ -695,6 +741,7 @@ mod tests {
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
             None,
+            None,
         ));
         local
             .run_until(async move {
@@ -832,6 +879,7 @@ mod tests {
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
             None,
+            None,
         ));
         let finished = local
             .run_until(async move {
@@ -888,6 +936,7 @@ mod tests {
             config,
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
+            None,
             None,
         ));
         let (first, second) = local
@@ -1096,6 +1145,7 @@ mod tests {
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
             None,
+            None,
         ));
         let (out, closed) = local
             .run_until(async move {
@@ -1160,6 +1210,7 @@ mod tests {
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
             None,
+            None,
         ));
         let (first, rest, closed) = local
             .run_until(async move {
@@ -1222,6 +1273,7 @@ mod tests {
             cfg(Limits::default()),
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
+            None,
             None,
         ));
         let upgraded = local
@@ -1429,6 +1481,7 @@ mod tests {
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
             None,
+            None,
         ));
         let served = local
             .run_until(async move {
@@ -1474,6 +1527,7 @@ mod tests {
             cfg(Limits::default()),
             Rc::new(RefCell::new(DateCache::new())),
             Bytes::new(),
+            None,
             None,
         ));
         local

@@ -10,6 +10,7 @@
 //! not what keeps these items alive.) Hence the `dead_code` allowances below.
 
 use super::Backend;
+use crate::conn::LocalShutdown;
 use crate::conn::{ConnConfig, Connection};
 use crate::service::{H1Service, Upgraded};
 use crate::write::DateCache;
@@ -44,6 +45,7 @@ impl Backend for NativeBackend {
         date: Rc<RefCell<DateCache>>,
         buffered: Bytes,
         peer: Option<SocketAddr>,
+        shutdown: Option<LocalShutdown>,
     ) -> io::Result<Option<Upgraded>>
     where
         IO: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -51,6 +53,7 @@ impl Backend for NativeBackend {
     {
         Connection::with_buffered(io, RcService(service), cfg, date, buffered)
             .with_peer(peer)
+            .with_shutdown(shutdown)
             .serve()
             .await
     }
